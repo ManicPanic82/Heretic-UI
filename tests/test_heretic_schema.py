@@ -1,7 +1,10 @@
 import sys
 
+import pytest
 import tomli_w
-from heretic.config import Settings
+
+heretic_config = pytest.importorskip('heretic.config')
+Settings = heretic_config.Settings
 
 from heretic_ui.configuration import build_heretic_config
 
