@@ -1,4 +1,4 @@
-from heretic_ui.app import build_heretic_config, merge_config
+from heretic_ui.configuration import build_heretic_config, merge_config
 
 
 def base_values():
