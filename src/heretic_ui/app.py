@@ -1247,6 +1247,9 @@ class MainWindow(QMainWindow):
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
         self.active_log_path = run_dir / "heretic-ui.log"
+        self.process_had_error = False
+        self.stop_requested = False
+        self.prompt_cancelled = False
         self.open_workspace_button.setEnabled(True)
         self.run_log.clear()
         self.stdout_buffer = ""
@@ -1274,8 +1277,15 @@ class MainWindow(QMainWindow):
             self.run_process.setCreateProcessArgumentsModifier(configure_process_group)
         self.run_process.start()
         if not self.run_process.waitForStarted(5000):
+            self.process_had_error = True
             QMessageBox.critical(self, "Could not start Heretic", self.run_process.errorString())
             self.phase_label.setText("Failed to start")
+            metadata_path = run_dir / "heretic-ui-run.json"
+            if metadata_path.is_file():
+                self.current_metadata["status"] = "failed"
+                self.current_metadata["start_error"] = self.run_process.errorString()
+                metadata_path.write_text(json.dumps(self.current_metadata, indent=2), encoding="utf-8")
+            self.refresh_history()
             return
         self.stop_button.setEnabled(True)
         self.start_button.setEnabled(False)
@@ -1286,6 +1296,7 @@ class MainWindow(QMainWindow):
     def _send_interrupt(self) -> None:
         if self.run_process.state() == QProcess.ProcessState.NotRunning:
             return
+        self.stop_requested = True
         pid = int(self.run_process.processId())
         try:
             if os.name == "nt":
@@ -1469,6 +1480,8 @@ class MainWindow(QMainWindow):
 
     def _handle_log_line(self, line: str) -> None:
         clean = ANSI_RE.sub("", line)
+        if re.search(r"(Traceback \\(most recent call last\\)|\\bError:|Configuration contains \\d+ errors|No optimization objectives configured)", clean, re.IGNORECASE):
+            self.process_had_error = True
         if not clean.strip():
             self.append_run_log("")
             return
@@ -1492,6 +1505,8 @@ class MainWindow(QMainWindow):
         dialog = PromptDialog(event, self)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         response = dialog.response if accepted else {"cancel": True}
+        if not accepted:
+            self.prompt_cancelled = True
         self.run_process.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
         self.run_process.waitForBytesWritten(1000)
 
@@ -1512,17 +1527,26 @@ class MainWindow(QMainWindow):
             self.stdout_buffer = ""
         self.stop_button.setEnabled(False)
         self.start_button.setEnabled(True)
-        if code == 0:
+        successful = code == 0 and not self.process_had_error and not self.prompt_cancelled
+        if self.stop_requested:
+            status_text = "Interrupted"
+            self.phase_label.setText("Stopped · completed trials remain checkpointed")
+        elif self.prompt_cancelled:
+            status_text = "Cancelled"
+            self.phase_label.setText("Cancelled by user")
+        elif successful:
+            status_text = "Completed"
             self.phase_label.setText("Process completed")
             self.progress.setValue(100)
         else:
-            self.phase_label.setText(f"Process ended (exit code {code})")
+            status_text = "Failed"
+            self.phase_label.setText(f"Process failed (exit code {code})")
         self.append_run_log(f"\nHeretic process exited with code {code}.")
         if self.current_run_dir:
             self.append_run_log(f"Run files: {self.current_run_dir}")
             metadata_path = self.current_run_dir / "heretic-ui-run.json"
             if metadata_path.is_file():
-                self.current_metadata["status"] = "completed" if code == 0 else "failed"
+                self.current_metadata["status"] = status_text.lower()
                 self.current_metadata["exit_code"] = code
                 self.current_metadata["finished_at"] = datetime.now().astimezone().isoformat()
                 try:
@@ -1534,6 +1558,7 @@ class MainWindow(QMainWindow):
         self.refresh_history()
 
     def _run_error(self, error: QProcess.ProcessError) -> None:
+        self.process_had_error = True
         self.append_run_log("Process error: " + self.run_process.errorString())
         self.phase_label.setText("Process error")
 
