@@ -30,7 +30,7 @@ try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
-from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QStandardPaths, QTimer
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QSettings, QStandardPaths, QTimer
 from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -259,7 +259,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {__version__}")
         self.resize(1440, 920)
         self.setMinimumSize(1120, 720)
-        self.env_path = default_env_path()
+        self.user_settings = QSettings("ManicPanic82", APP_NAME)
+        self.env_path = Path(self.user_settings.value("environment_path", str(default_env_path())))
         self.imported_config: dict[str, Any] = {}
         self.imported_config_path: Path | None = None
         self.install_process = QProcess(self)
@@ -274,6 +275,17 @@ class MainWindow(QMainWindow):
         self.config_editor_manual = False
         self._closing_after_interrupt = False
         self._setup_ui()
+        self.env_path_edit.setText(str(self.env_path))
+        self.torch_args.setText(str(self.user_settings.value("torch_args", self.torch_args.text())))
+        self.workspace_edit.setText(str(self.user_settings.value("workspace", self.workspace_edit.text())))
+        self.model_edit.setText(str(self.user_settings.value("last_model", "")))
+        saved_preset = str(self.user_settings.value("preset_path", ""))
+        if saved_preset and Path(saved_preset).is_file():
+            self._load_config_preset_path(Path(saved_preset), show_dialog=False)
+        self.env_path_edit.textChanged.connect(self._save_user_settings)
+        self.torch_args.textChanged.connect(self._save_user_settings)
+        self.workspace_edit.textChanged.connect(self._save_user_settings)
+        self.model_edit.textChanged.connect(self._save_user_settings)
         self.install_process.readyReadStandardOutput.connect(self._install_output)
         self.install_process.finished.connect(self._install_finished)
         self.install_process.errorOccurred.connect(self._install_error)
@@ -763,6 +775,16 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttons)
         page.setLayout(layout)
         return page
+
+    def _save_user_settings(self) -> None:
+        if not hasattr(self, "user_settings"):
+            return
+        self.user_settings.setValue("environment_path", self.env_path_edit.text())
+        self.user_settings.setValue("torch_args", self.torch_args.text())
+        self.user_settings.setValue("workspace", self.workspace_edit.text())
+        self.user_settings.setValue("last_model", self.model_edit.text())
+        if self.imported_config_path:
+            self.user_settings.setValue("preset_path", str(self.imported_config_path))
 
     def _browse_env(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Choose Heretic environment", str(self.env_path))
