@@ -1447,6 +1447,13 @@ class MainWindow(QMainWindow):
     def append_run_log(self, text: str) -> None:
         self.run_log.appendPlainText(text)
         self.run_log.ensureCursorVisible()
+        if self.active_log_path is not None:
+            try:
+                self.active_log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.active_log_path.open("a", encoding="utf-8") as log_file:
+                    log_file.write(text + "\n")
+            except OSError:
+                pass
 
     def _run_finished(self, code: int, status: QProcess.ExitStatus) -> None:
         if self.stdout_buffer.strip():
@@ -1462,6 +1469,18 @@ class MainWindow(QMainWindow):
         self.append_run_log(f"\nHeretic process exited with code {code}.")
         if self.current_run_dir:
             self.append_run_log(f"Run files: {self.current_run_dir}")
+            metadata_path = self.current_run_dir / "heretic-ui-run.json"
+            if metadata_path.is_file():
+                self.current_metadata["status"] = "completed" if code == 0 else "failed"
+                self.current_metadata["exit_code"] = code
+                self.current_metadata["finished_at"] = datetime.now().astimezone().isoformat()
+                try:
+                    metadata_path.write_text(
+                        json.dumps(self.current_metadata, indent=2), encoding="utf-8"
+                    )
+                except OSError as exc:
+                    self.append_run_log(f"Could not update run metadata: {exc}")
+        self.refresh_history()
 
     def _run_error(self, error: QProcess.ProcessError) -> None:
         self.append_run_log("Process error: " + self.run_process.errorString())
@@ -1473,24 +1492,17 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.warning(
             self,
             "Stop Heretic",
-            "This forcibly stops the Heretic process. Completed trials are checkpointed by Heretic, "
-            "but the currently running trial may be lost. Stop now?",
+            "Request a graceful interrupt? Heretic handles Ctrl+C during optimization and preserves "
+            "completed trials in its checkpoint. The current trial may be lost.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self.run_process.kill()
-            self.phase_label.setText("Stopping…")
+            self._send_interrupt()
 
     def open_workspace(self) -> None:
-        if not self.current_run_dir or not self.current_run_dir.exists():
-            return
-        if sys.platform == "win32":
-            os.startfile(str(self.current_run_dir))  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(self.current_run_dir)])
-        else:
-            subprocess.Popen(["xdg-open", str(self.current_run_dir)])
+        if self.current_run_dir and self.current_run_dir.exists():
+            self._open_folder(self.current_run_dir)
 
     def closeEvent(self, event: Any) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
@@ -1503,8 +1515,11 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.run_process.kill()
-            self.run_process.waitForFinished(3000)
+            self._closing_after_interrupt = True
+            self._send_interrupt()
+            if not self.run_process.waitForFinished(15000):
+                self.run_process.kill()
+                self.run_process.waitForFinished(3000)
         event.accept()
 
 
