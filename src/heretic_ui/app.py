@@ -873,7 +873,7 @@ class MainWindow(QMainWindow):
             return
         source = self.install_source.currentData()
         if source == "pypi":
-            package = ["-U", "heretic-llm"]
+            package = ["-U", "heretic-llm>=2.0,<3.0"]
         elif source == "github":
             package = ["git+https://github.com/p-e-w/heretic.git"]
             QMessageBox.warning(
@@ -1206,12 +1206,13 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(4)
 
         runner = Path(__file__).with_name("runner.py")
+        run_dir = run_dir.resolve()
         self.run_process.setWorkingDirectory(str(run_dir))
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")
         env.insert("PYTHONUNBUFFERED", "1")
         if config_path:
-            env.insert("HERETIC_CONFIG_FILE", str(config_path))
+            env.insert("HERETIC_CONFIG_FILE", str(config_path.resolve()))
         else:
             env.remove("HERETIC_CONFIG_FILE")
         self.run_process.setProcessEnvironment(env)
@@ -1330,80 +1331,71 @@ class MainWindow(QMainWindow):
         if not model:
             QMessageBox.warning(self, "Model required", "Enter a Hugging Face model ID or local model folder.")
             return
-        if not self.env_python.exists():
-            QMessageBox.warning(self, "Environment missing", "Create the Heretic environment first.")
-            self.nav.setCurrentRow(1)
-            return
-
-        info = probe_python(self.env_python)
-        if info.get("error"):
-            QMessageBox.critical(self, "Environment check failed", info["error"])
-            return
-        if not info.get("heretic"):
-            QMessageBox.warning(self, "Heretic not installed", "Install Heretic in the selected environment first.")
-            self.nav.setCurrentRow(1)
-            return
-        if not info.get("torch"):
-            QMessageBox.warning(self, "PyTorch not installed", "Install PyTorch in the selected environment first.")
-            self.nav.setCurrentRow(1)
+        info = self._check_heretic_environment()
+        if not info:
             return
         if not info.get("cuda"):
             answer = QMessageBox.warning(
                 self, "CUDA unavailable",
-                "PyTorch cannot currently see a CUDA GPU. Heretic can run on CPU, but upstream warns this is orders of magnitude slower. Continue anyway?",
+                "PyTorch cannot currently see a CUDA GPU. Heretic can run on CPU, but upstream describes this as orders of magnitude slower. Continue anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
 
-        workspace = Path(self.workspace_edit.text()).expanduser()
+        if self.config_editor_manual:
+            try:
+                config = tomllib.loads(self.config_editor.toPlainText())
+            except Exception as exc:
+                QMessageBox.critical(self, "Invalid configuration", str(exc))
+                self.nav.setCurrentRow(3)
+                return
+        else:
+            config = self._compose_config()
+        issues = validate_config_shape(config)
+        if issues:
+            QMessageBox.warning(
+                self, "Heretic configuration is not ready",
+                "\n\n".join(issues)
+                + "\n\nOpen Advanced Config to correct the settings.",
+            )
+            self.nav.setCurrentRow(3)
+            return
+
+        workspace = Path(self.workspace_edit.text()).expanduser().resolve()
         workspace.mkdir(parents=True, exist_ok=True)
-        run_name = f"{clean_slug(Path(model).name if Path(model).exists() else model)}_{datetime.now():%Y%m%d_%H%M%S}"
+        model_label = Path(model).name if Path(model).exists() else model
+        run_name = f"{clean_slug(model_label)}_{datetime.now():%Y%m%d_%H%M%S}"
         run_dir = workspace / run_name
         run_dir.mkdir(parents=True, exist_ok=False)
         (run_dir / "checkpoints").mkdir()
-        config = build_heretic_config(self._run_values())
-        if self.imported_config:
-            config = merge_config(config, self.imported_config)
         config_path = run_dir / "config.toml"
         config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
+        self.current_metadata = {
+            "model": model,
+            "heretic_version": info.get("heretic"),
+            "torch_version": info.get("torch"),
+            "environment": info,
+            "config": config,
+            "imported_config": str(self.imported_config_path) if self.imported_config_path else None,
+            "status": "running",
+            "created_at": datetime.now().astimezone().isoformat(),
+            "last_started_at": datetime.now().astimezone().isoformat(),
+        }
         (run_dir / "heretic-ui-run.json").write_text(
-            json.dumps({
-                "model": model,
-                "environment": info,
-                "config": config,
-                "imported_config": str(self.imported_config_path) if self.imported_config_path else None,
-            }, indent=2),
+            json.dumps(self.current_metadata, indent=2),
             encoding="utf-8",
         )
-        self.current_run_dir = run_dir
-        self.open_workspace_button.setEnabled(True)
-        self.run_log.clear()
-        self.stdout_buffer = ""
-        self.progress.setValue(0)
-        self.phase_label.setText("Starting Heretic…")
-        self.trial_label.setText(f"Workspace: {run_dir}")
-        self.nav.setCurrentRow(3)
-
-        runner = Path(__file__).with_name("runner.py")
-        self.run_process.setWorkingDirectory(str(run_dir))
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUTF8", "1")
-        env.insert("PYTHONUNBUFFERED", "1")
-        env.insert("HERETIC_CONFIG_FILE", str(config_path))
-        self.run_process.setProcessEnvironment(env)
-        self.run_process.setProgram(str(self.env_python))
-        self.run_process.setArguments(["-u", str(runner), "--model", model])
-        self.run_process.start()
-        if not self.run_process.waitForStarted(5000):
-            QMessageBox.critical(self, "Could not start Heretic", self.run_process.errorString())
-            self.phase_label.setText("Failed to start")
-            return
-        self.stop_button.setEnabled(True)
-        self.start_button.setEnabled(False)
-        self.append_run_log(f"Workspace: {run_dir}")
-        self.append_run_log(f"Heretic version: {info.get('heretic')} · PyTorch: {info.get('torch')}")
+        self._launch_runner(
+            model=model,
+            run_dir=run_dir,
+            args=["--model", model],
+            config_path=config_path,
+            info=info,
+            process_kind="run",
+        )
+        self.refresh_history()
 
     def _run_output(self) -> None:
         chunk = bytes(self.run_process.readAllStandardOutput()).decode("utf-8", errors="replace")
