@@ -29,11 +29,15 @@ jobs:
           python -m pip install "pyinstaller>=6.0"
       - name: Build Windows application
         run: |
-          python -m PyInstaller --noconfirm --clean --windowed --name HereticUI --paths src --collect-all PySide6 --collect-all shiboken6 src/HereticUI.py
+          python -m PyInstaller --noconfirm --clean --windowed --name HereticUI --paths src --collect-all PySide6 --collect-all shiboken6 --add-data "src/heretic_ui/runner.py;heretic_ui" src/HereticUI.py
       - name: Smoke-test the frozen desktop executable
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
+          $runner = "dist/HereticUI/_internal/heretic_ui/runner.py"
+          if (-not (Test-Path $runner)) {
+            throw "Packaged Heretic runner is missing: $runner"
+          }
           $exe = (Resolve-Path "dist/HereticUI/HereticUI.exe").Path
           $process = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 8
