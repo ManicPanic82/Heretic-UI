@@ -30,6 +30,18 @@ jobs:
       - name: Build Windows application
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --name HereticUI --paths src --collect-all PySide6 --collect-all shiboken6 src/HereticUI.py
+      - name: Smoke-test the frozen desktop executable
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $exe = (Resolve-Path "dist/HereticUI/HereticUI.exe").Path
+          $process = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 8
+          $process.Refresh()
+          if ($process.HasExited) {
+            throw "The packaged Heretic UI exited during startup with code $($process.ExitCode)."
+          }
+          Stop-Process -Id $process.Id -Force
       - name: Add documentation and create archive
         shell: pwsh
         run: |
