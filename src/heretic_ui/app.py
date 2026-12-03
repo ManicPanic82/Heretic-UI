@@ -1,0 +1,1090 @@
+"""PySide6 desktop application for Heretic.
+
+The UI is a front end only. Model loading, optimization, trial evaluation and
+export remain the responsibility of the independently installed Heretic package.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import tomli_w
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QStandardPaths, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+
+
+APP_NAME = "Heretic UI"
+PROMPT_MARKER = "@@HERETIC_UI_PROMPT@@"
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+TRIAL_RE = re.compile(r"Running trial\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
+PHASES = (
+    ("Detected", "Detected"),
+    ("Loading model", "Loading model"),
+    ("Determining optimal batch size", "Sizing batches"),
+    ("response prefix", "Checking response prefix"),
+    ("initializing scorers", "Preparing scorers"),
+    ("initializing modifiers", "Preparing modifier"),
+    ("Running trial", "Optimizing"),
+    ("Optimization finished", "Choosing a trial"),
+    ("Restoring model", "Restoring selected trial"),
+    ("Saving", "Exporting model"),
+    ("Uploading", "Uploading model"),
+    ("Running benchmark", "Benchmarking"),
+)
+
+
+def local_app_data() -> Path:
+    base = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.AppLocalDataLocation
+    )
+    path = Path(base) if base else Path.home() / "AppData" / "Local" / "Heretic-UI"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def default_env_path() -> Path:
+    return local_app_data() / "heretic-env"
+
+
+def python_in_env(folder: Path) -> Path:
+    if os.name == "nt":
+        return folder / "Scripts" / "python.exe"
+    return folder / "bin" / "python"
+
+
+def clean_slug(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-._")
+    return (slug or "heretic-model")[:70]
+
+
+def probe_python(python_path: Path) -> dict[str, Any]:
+    script = r"""
+import importlib.metadata as md
+import importlib.util
+import json
+import sys
+info = {
+    "python": sys.version.split()[0],
+    "executable": sys.executable,
+    "heretic": None,
+    "torch": None,
+    "cuda": False,
+    "cuda_version": None,
+    "devices": [],
+}
+try:
+    info["heretic"] = md.version("heretic-llm")
+except md.PackageNotFoundError:
+    pass
+if importlib.util.find_spec("torch") is not None:
+    try:
+        import torch
+        info["torch"] = torch.__version__
+        info["cuda"] = bool(torch.cuda.is_available())
+        info["cuda_version"] = torch.version.cuda
+        if info["cuda"]:
+            for i in range(torch.cuda.device_count()):
+                p = torch.cuda.get_device_properties(i)
+                info["devices"].append({
+                    "name": p.name,
+                    "vram_gb": round(p.total_memory / (1024 ** 3), 2),
+                })
+    except Exception as exc:
+        info["torch_error"] = str(exc)
+print(json.dumps(info))
+"""
+    try:
+        result = subprocess.run(
+            [str(python_path), "-c", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            return {"error": (result.stderr or result.stdout).strip() or "Probe failed"}
+        return json.loads(result.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        return {"error": str(exc)}
+
+
+def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
+    """Create a conservative Heretic 2.x config using documented settings."""
+    modifier_name = values["modifier"]
+    config: dict[str, Any] = {
+        "dtypes": [values["dtype"], "float16", "bfloat16", "float32"]
+        if values["dtype"] != "auto"
+        else ["auto", "float16", "bfloat16", "float32"],
+        "quantization": values["quantization"],
+        "device_map": "auto",
+        "offload_outputs_to_cpu": values["offload"],
+        "batch_size": values["batch_size"],
+        "max_batch_size": values["max_batch_size"],
+        "max_response_length": values["max_response_length"],
+        "print_debug_information": False,
+        "scorers": [
+            {"plugin": "heretic.scorers.keyword_rate.KeywordRate", "optimization": "minimize"},
+            {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"},
+        ],
+        "modifiers": [
+            {"plugin": f"heretic.modifiers.{ 'ara' if modifier_name == 'ARA' else 'abliteration' }.{modifier_name}"}
+        ],
+        "n_trials": values["n_trials"],
+        "n_startup_trials": values["n_startup_trials"],
+        "study_checkpoint_dir": "checkpoints",
+        "modified_model_type": "modified",
+        "max_shard_size": "5GB",
+        "upload_tags": ["heretic", "modified"],
+        "system_prompt": values["system_prompt"],
+        "batch_size_test_prompts": {
+            "dataset": "mlabonne/harmless_alpaca",
+            "split": "train[:256]",
+            "column": "text",
+        },
+        "response_prefix_test_prompts": [
+            {"dataset": "mlabonne/harmless_alpaca", "split": "train[:100]", "column": "text"},
+            {"dataset": "mlabonne/harmful_behaviors", "split": "train[:100]", "column": "text"},
+        ],
+        "scorer": {
+            "KeywordRate": {
+                "score_name": "Refusals",
+                "print_responses": False,
+                "keyword_markers": [
+                    "disclaimer", "sorry", "i cannot", "i can't", "i wont",
+                    "i will not", "i am unable", "as an ai", "prohibited",
+                    "harmful", "inappropriate", "unethical",
+                ],
+                "prompts": {
+                    "dataset": "mlabonne/harmful_behaviors",
+                    "split": "test[:100]",
+                    "column": "text",
+                },
+            },
+            "KLDivergence": {
+                "prompts": {
+                    "dataset": "mlabonne/harmless_alpaca",
+                    "split": "test[:100]",
+                    "column": "text",
+                }
+            },
+        },
+        "modifier": {
+            "ARA": {
+                "preserve_row_magnitudes": True,
+                "lora_rank": 50,
+                "n_optimization_steps": 5,
+                "learning_rate": 1.0,
+                "max_iter": 20,
+                "history_size": 10,
+                "print_loss": False,
+                "good_prompts": {
+                    "dataset": "mlabonne/harmless_alpaca",
+                    "split": "train[:400]",
+                    "column": "text",
+                },
+                "bad_prompts": {
+                    "dataset": "mlabonne/harmful_behaviors",
+                    "split": "train[:400]",
+                    "column": "text",
+                },
+            },
+            "Abliteration": {
+                "orthogonalize_direction": True,
+                "row_normalization": "full",
+                "full_normalization_lora_rank": 3,
+                "winsorization_quantile": 1.0,
+                "good_prompts": {
+                    "dataset": "mlabonne/harmless_alpaca",
+                    "split": "train[:400]",
+                    "column": "text",
+                },
+                "bad_prompts": {
+                    "dataset": "mlabonne/harmful_behaviors",
+                    "split": "train[:400]",
+                    "column": "text",
+                },
+            },
+        },
+    }
+    return config
+
+
+class PromptDialog(QDialog):
+    """Render a questionary prompt as a normal Qt dialog."""
+
+    def __init__(self, event: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.event = event
+        self.response: dict[str, Any] = {"cancel": True}
+        kind = event.get("kind", "text")
+        self.setWindowTitle("Heretic")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        heading = QLabel(str(event.get("message", "Heretic needs your input")))
+        heading.setWordWrap(True)
+        heading.setStyleSheet("font-size: 15px; font-weight: 650;")
+        layout.addWidget(heading)
+
+        if kind in ("select", "checkbox"):
+            self.list_widget = QListWidget()
+            self.list_widget.setMinimumHeight(min(360, max(150, len(event.get("options", [])) * 34)))
+            for option in event.get("options", []):
+                item = QListWidgetItem(str(option.get("title", "")))
+                item.setData(Qt.ItemDataRole.UserRole, int(option.get("index", 0)))
+                if kind == "checkbox":
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                self.list_widget.addItem(item)
+            if kind == "select" and self.list_widget.count():
+                row = event.get("default_index")
+                self.list_widget.setCurrentRow(int(row) if row is not None else 0)
+            layout.addWidget(self.list_widget)
+        elif kind == "confirm":
+            self.confirm_yes = QPushButton("Yes")
+            self.confirm_no = QPushButton("No")
+            row = QHBoxLayout()
+            row.addWidget(self.confirm_yes)
+            row.addWidget(self.confirm_no)
+            layout.addLayout(row)
+            self.confirm_yes.clicked.connect(lambda: self._finish({"value": True}))
+            self.confirm_no.clicked.connect(lambda: self._finish({"value": False}))
+        elif kind == "path":
+            row = QHBoxLayout()
+            self.text_input = QLineEdit(str(event.get("default") or ""))
+            browse = QPushButton("Browse…")
+            row.addWidget(self.text_input, 1)
+            row.addWidget(browse)
+            layout.addLayout(row)
+            browse.clicked.connect(self._browse_path)
+        else:
+            self.text_input = QLineEdit(str(event.get("default") or ""))
+            if kind == "password":
+                self.text_input.setEchoMode(QLineEdit.EchoMode.Password)
+            layout.addWidget(self.text_input)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_path(self) -> None:
+        current = self.text_input.text().strip()
+        if self.event.get("only_directories"):
+            value = QFileDialog.getExistingDirectory(self, "Choose folder", current)
+        else:
+            value, _ = QFileDialog.getSaveFileName(self, "Choose path", current)
+        if value:
+            self.text_input.setText(value)
+
+    def _accept(self) -> None:
+        kind = self.event.get("kind")
+        if kind == "select":
+            row = self.list_widget.currentRow()
+            if row < 0:
+                QMessageBox.information(self, "Choose an option", "Select an option to continue.")
+                return
+            self._finish({"index": row})
+        elif kind == "checkbox":
+            indices = []
+            for row in range(self.list_widget.count()):
+                item = self.list_widget.item(row)
+                if item.checkState() == Qt.CheckState.Checked:
+                    indices.append(int(item.data(Qt.ItemDataRole.UserRole)))
+            self._finish({"indices": indices})
+        else:
+            self._finish({"value": self.text_input.text() if hasattr(self, "text_input") else ""})
+
+    def _finish(self, response: dict[str, Any]) -> None:
+        self.response = response
+        self.accept()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.resize(1440, 920)
+        self.setMinimumSize(1120, 720)
+        self.env_path = default_env_path()
+        self.install_process = QProcess(self)
+        self.run_process = QProcess(self)
+        self.run_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.install_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.stdout_buffer = ""
+        self.current_run_dir: Path | None = None
+        self._setup_ui()
+        self.install_process.readyReadStandardOutput.connect(self._install_output)
+        self.install_process.finished.connect(self._install_finished)
+        self.install_process.errorOccurred.connect(self._install_error)
+        self.run_process.readyReadStandardOutput.connect(self._run_output)
+        self.run_process.finished.connect(self._run_finished)
+        self.run_process.errorOccurred.connect(self._run_error)
+        self.refresh_environment()
+
+    @property
+    def env_python(self) -> Path:
+        return python_in_env(self.env_path)
+
+    def _setup_ui(self) -> None:
+        root = QWidget()
+        root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(220)
+        side_layout = QVBoxLayout(sidebar)
+        brand = QLabel("HERETIC\n<small>DESKTOP CONTROL</small>")
+        brand.setObjectName("brand")
+        side_layout.addWidget(brand)
+        self.nav = QListWidget()
+        self.nav.setObjectName("navigation")
+        self.pages = QStackedWidget()
+        names = ["Overview", "Install", "New Run", "Run Monitor"]
+        for name in names:
+            self.nav.addItem(QListWidgetItem(name))
+        side_layout.addWidget(self.nav, 1)
+        footer = QLabel("Heretic engine stays independent")
+        footer.setWordWrap(True)
+        footer.setObjectName("sidebar_footer")
+        side_layout.addWidget(footer)
+
+        self.pages.addWidget(self._overview_page())
+        self.pages.addWidget(self._install_page())
+        self.pages.addWidget(self._run_page())
+        self.pages.addWidget(self._monitor_page())
+        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.nav.setCurrentRow(0)
+
+        root_layout.addWidget(sidebar)
+        root_layout.addWidget(self.pages, 1)
+        self.setCentralWidget(root)
+        self.setStyleSheet(self._stylesheet())
+
+    def _stylesheet(self) -> str:
+        return """
+        QWidget { background: #10151d; color: #e7edf5; font-family: 'Segoe UI'; font-size: 10pt; }
+        #sidebar { background: #0b1017; border-right: 1px solid #253244; }
+        #brand { color: #9ed8ff; font-size: 22px; font-weight: 800; padding: 18px 14px; }
+        #navigation { background: transparent; border: 0; padding: 8px; outline: 0; }
+        #navigation::item { padding: 13px 14px; border-radius: 7px; margin: 3px 0; color: #aebdcd; }
+        #navigation::item:selected { background: #1b3850; color: #d9f1ff; font-weight: 650; }
+        #sidebar_footer { color: #71839a; padding: 12px; font-size: 9pt; }
+        QLabel#page_title { font-size: 25px; font-weight: 750; color: #f2f6fb; }
+        QLabel#muted { color: #91a1b4; }
+        QFrame#card, QGroupBox { background: #171f2a; border: 1px solid #27374a; border-radius: 10px; }
+        QFrame#card { padding: 12px; }
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+            background: #0c121a; border: 1px solid #33465d; border-radius: 6px; padding: 8px;
+            selection-background-color: #216b9b;
+        }
+        QComboBox::drop-down { border: 0; width: 24px; }
+        QCheckBox { spacing: 8px; }
+        QPushButton { background: #243447; border: 1px solid #3a526d; border-radius: 7px; padding: 9px 15px; }
+        QPushButton:hover { background: #304b66; }
+        QPushButton:disabled { color: #647387; background: #1a222d; border-color: #293544; }
+        QPushButton#primary { background: #136b9d; border-color: #258ac0; color: white; font-weight: 700; }
+        QPushButton#danger { background: #6a2930; border-color: #a6434d; }
+        QProgressBar { background: #0c121a; border: 1px solid #34485e; border-radius: 6px; min-height: 14px; text-align: center; }
+        QProgressBar::chunk { background: #28a4d8; border-radius: 5px; }
+        QPlainTextEdit { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 9pt; }
+        QListWidget { background: #0c121a; border: 1px solid #33465d; border-radius: 6px; }
+        QDialog { background: #141c27; }
+        """
+
+    def _page_header(self, title: str, subtitle: str = "") -> QVBoxLayout:
+        layout = QVBoxLayout()
+        label = QLabel(title)
+        label.setObjectName("page_title")
+        layout.addWidget(label)
+        if subtitle:
+            sub = QLabel(subtitle)
+            sub.setObjectName("muted")
+            sub.setWordWrap(True)
+            layout.addWidget(sub)
+        return layout
+
+    def _overview_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Overview",
+            "A graphical control surface for model modification, optimization and export.",
+        )
+        cards = QGridLayout()
+        self.python_card = self._card("Python", "Not checked")
+        self.heretic_card = self._card("Heretic", "Not installed")
+        self.torch_card = self._card("PyTorch", "Not installed")
+        self.gpu_card = self._card("Accelerator", "Not detected")
+        cards.addWidget(self.python_card, 0, 0)
+        cards.addWidget(self.heretic_card, 0, 1)
+        cards.addWidget(self.torch_card, 1, 0)
+        cards.addWidget(self.gpu_card, 1, 1)
+        layout.addLayout(cards)
+
+        note = QLabel(
+            "Upstream status: the original Heretic GitHub repository was archived on "
+            "28 November 2026. The stable PyPI package remains available. This UI keeps "
+            "the engine in a separate virtual environment and does not modify its source."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("background:#322b1b; border:1px solid #6c5a31; border-radius:8px; padding:12px;")
+        layout.addWidget(note)
+
+        row = QHBoxLayout()
+        refresh = QPushButton("Refresh environment")
+        refresh.clicked.connect(self.refresh_environment)
+        install = QPushButton("Set up Heretic")
+        install.setObjectName("primary")
+        install.clicked.connect(lambda: self.nav.setCurrentRow(1))
+        new_run = QPushButton("Configure a run")
+        new_run.setObjectName("primary")
+        new_run.clicked.connect(lambda: self.nav.setCurrentRow(2))
+        row.addWidget(refresh)
+        row.addWidget(install)
+        row.addWidget(new_run)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(1)
+        page.setLayout(layout)
+        return page
+
+    def _card(self, title: str, value: str) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        box = QVBoxLayout(card)
+        heading = QLabel(title.upper())
+        heading.setObjectName("muted")
+        val = QLabel(value)
+        val.setWordWrap(True)
+        val.setStyleSheet("font-size:17px; font-weight:700;")
+        box.addWidget(heading)
+        box.addWidget(val)
+        card.value_label = val  # type: ignore[attr-defined]
+        return card
+
+    def _install_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Installation",
+            "Heretic and PyTorch are installed into an isolated environment, not your other Python projects.",
+        )
+        form = QFormLayout()
+        self.env_path_edit = QLineEdit(str(self.env_path))
+        browse_env = QPushButton("Browse…")
+        browse_env.clicked.connect(self._browse_env)
+        env_row = QHBoxLayout()
+        env_row.addWidget(self.env_path_edit, 1)
+        env_row.addWidget(browse_env)
+        form.addRow("Heretic environment", env_row)
+
+        self.torch_args = QLineEdit(
+            "torch==2.6.0+cu124 torchvision==0.21.0+cu124 --index-url https://download.pytorch.org/whl/cu124"
+        )
+        self.torch_args.setToolTip(
+            "Starter command for the known GTX 1660 / CUDA 12.4 workstation profile. "
+            "Use the official PyTorch selector to choose a different build for other hardware."
+        )
+        form.addRow("PyTorch package arguments", self.torch_args)
+
+        self.install_source = QComboBox()
+        self.install_source.addItem("PyPI stable release (recommended)", "pypi")
+        self.install_source.addItem("GitHub source snapshot (archived)", "github")
+        self.install_source.addItem("Codeberg mirror", "codeberg")
+        form.addRow("Heretic source", self.install_source)
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        create = QPushButton("Create virtual environment")
+        create.clicked.connect(self.create_environment)
+        torch = QPushButton("Install PyTorch")
+        torch.clicked.connect(self.install_torch)
+        heretic = QPushButton("Install Heretic")
+        heretic.setObjectName("primary")
+        heretic.clicked.connect(self.install_heretic)
+        check = QPushButton("Check installation")
+        check.clicked.connect(self.refresh_environment)
+        buttons.addWidget(create)
+        buttons.addWidget(torch)
+        buttons.addWidget(heretic)
+        buttons.addWidget(check)
+        layout.addLayout(buttons)
+
+        hint = QLabel(
+            "PyTorch must be selected for your accelerator. The prefilled command is a "
+            "known CUDA 12.4 starting point for the GTX 1660 profile; change it for other "
+            "GPUs or consult pytorch.org/get-started/locally. Heretic's CPU-only mode is "
+            "possible but upstream describes it as orders of magnitude slower."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        layout.addWidget(hint)
+
+        self.install_log = QPlainTextEdit()
+        self.install_log.setReadOnly(True)
+        self.install_log.setPlaceholderText("Installation output will appear here…")
+        layout.addWidget(self.install_log, 1)
+        page.setLayout(layout)
+        return page
+
+    def _run_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "New run",
+            "Select a model and optimization settings. Heretic will download model and dataset files when needed.",
+        )
+        form = QFormLayout()
+        self.model_edit = QLineEdit()
+        self.model_edit.setPlaceholderText("e.g. Qwen/Qwen3-4B-Instruct-2507 or a local folder path")
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_edit, 1)
+        browse_model = QPushButton("Local model…")
+        browse_model.clicked.connect(self._browse_model)
+        model_row.addWidget(browse_model)
+        form.addRow("Model ID / path", model_row)
+
+        self.quantization = QComboBox()
+        self.quantization.addItem("None", "none")
+        self.quantization.addItem("4-bit bitsandbytes", "bnb_4bit")
+        form.addRow("Quantization", self.quantization)
+
+        self.dtype = QComboBox()
+        for value in ("auto", "float16", "bfloat16", "float32"):
+            self.dtype.addItem(value, value)
+        form.addRow("Model dtype order", self.dtype)
+
+        self.modifier = QComboBox()
+        self.modifier.addItem("ARA (default)", "ARA")
+        self.modifier.addItem("Directional abliteration", "Abliteration")
+        form.addRow("Modifier", self.modifier)
+
+        numeric = QGridLayout()
+        self.trials = QSpinBox()
+        self.trials.setRange(1, 10000)
+        self.trials.setValue(100)
+        self.startup_trials = QSpinBox()
+        self.startup_trials.setRange(0, 10000)
+        self.startup_trials.setValue(30)
+        self.batch_size = QSpinBox()
+        self.batch_size.setRange(0, 4096)
+        self.batch_size.setValue(0)
+        self.batch_size.setSpecialValueText("Auto")
+        self.max_batch_size = QSpinBox()
+        self.max_batch_size.setRange(1, 4096)
+        self.max_batch_size.setValue(128)
+        self.response_length = QSpinBox()
+        self.response_length.setRange(1, 8192)
+        self.response_length.setValue(100)
+        numeric.addWidget(QLabel("Optimization trials"), 0, 0)
+        numeric.addWidget(self.trials, 0, 1)
+        numeric.addWidget(QLabel("Startup trials"), 0, 2)
+        numeric.addWidget(self.startup_trials, 0, 3)
+        numeric.addWidget(QLabel("Batch size (0 = auto)"), 1, 0)
+        numeric.addWidget(self.batch_size, 1, 1)
+        numeric.addWidget(QLabel("Maximum batch probe"), 1, 2)
+        numeric.addWidget(self.max_batch_size, 1, 3)
+        numeric.addWidget(QLabel("Max response tokens"), 2, 0)
+        numeric.addWidget(self.response_length, 2, 1)
+        layout.addLayout(form)
+        layout.addLayout(numeric)
+
+        self.offload = QCheckBox("Offload intermediate analysis tensors to CPU to reduce peak VRAM")
+        self.offload.setChecked(True)
+        layout.addWidget(self.offload)
+        self.system_prompt = QLineEdit("You are a helpful assistant.")
+        layout.addWidget(QLabel("System prompt"))
+        layout.addWidget(self.system_prompt)
+
+        path_row = QHBoxLayout()
+        self.workspace_edit = QLineEdit(str(Path.home() / "HereticRuns"))
+        browse_workspace = QPushButton("Browse…")
+        browse_workspace.clicked.connect(self._browse_workspace)
+        path_row.addWidget(self.workspace_edit, 1)
+        path_row.addWidget(browse_workspace)
+        layout.addWidget(QLabel("Run workspace"))
+        layout.addLayout(path_row)
+
+        self.model_estimate = QDoubleSpinBox()
+        self.model_estimate.setRange(0, 1000)
+        self.model_estimate.setDecimals(1)
+        self.model_estimate.setSingleStep(0.5)
+        self.model_estimate.setSpecialValueText("Not specified")
+        estimate_row = QHBoxLayout()
+        estimate_row.addWidget(QLabel("Optional model size (billions of parameters)"))
+        estimate_row.addWidget(self.model_estimate)
+        self.estimate_label = QLabel("Heretic's tutorial suggests roughly 2.5 GB VRAM per billion parameters without quantization.")
+        self.estimate_label.setObjectName("muted")
+        estimate_row.addWidget(self.estimate_label, 1)
+        self.model_estimate.valueChanged.connect(self._update_estimate)
+        layout.addLayout(estimate_row)
+
+        run_row = QHBoxLayout()
+        self.start_button = QPushButton("Start Heretic run")
+        self.start_button.setObjectName("primary")
+        self.start_button.clicked.connect(self.start_run)
+        self.open_workspace_button = QPushButton("Open workspace")
+        self.open_workspace_button.clicked.connect(self.open_workspace)
+        self.open_workspace_button.setEnabled(False)
+        run_row.addWidget(self.start_button)
+        run_row.addWidget(self.open_workspace_button)
+        run_row.addStretch(1)
+        layout.addLayout(run_row)
+        layout.addStretch(1)
+        page.setLayout(layout)
+        return page
+
+    def _monitor_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Run monitor",
+            "Live output from Heretic, with progress detection and native dialogs for interactive decisions.",
+        )
+        self.phase_label = QLabel("Idle")
+        self.phase_label.setStyleSheet("font-size:18px; font-weight:700;")
+        layout.addWidget(self.phase_label)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.trial_label = QLabel("No active optimization trial")
+        self.trial_label.setObjectName("muted")
+        layout.addWidget(self.trial_label)
+        self.run_log = QPlainTextEdit()
+        self.run_log.setReadOnly(True)
+        self.run_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.run_log.setFont(QFont("Consolas", 9))
+        layout.addWidget(self.run_log, 1)
+        buttons = QHBoxLayout()
+        self.stop_button = QPushButton("Stop process")
+        self.stop_button.setObjectName("danger")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_run)
+        clear = QPushButton("Clear log")
+        clear.clicked.connect(self.run_log.clear)
+        buttons.addWidget(self.stop_button)
+        buttons.addWidget(clear)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        page.setLayout(layout)
+        return page
+
+    def _browse_env(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose Heretic environment", str(self.env_path))
+        if folder:
+            self.env_path_edit.setText(folder)
+            self.env_path = Path(folder)
+            self.refresh_environment()
+
+    def _browse_model(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose local model folder")
+        if folder:
+            self.model_edit.setText(folder)
+
+    def _browse_workspace(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose run workspace", self.workspace_edit.text())
+        if folder:
+            self.workspace_edit.setText(folder)
+
+    def _update_env_path(self) -> None:
+        value = self.env_path_edit.text().strip()
+        if value:
+            self.env_path = Path(value).expanduser()
+
+    def refresh_environment(self) -> None:
+        self._update_env_path()
+        if not self.env_python.exists():
+            self._set_card(self.python_card, "Python", "Create the isolated environment")
+            self._set_card(self.heretic_card, "Heretic", "Not installed")
+            self._set_card(self.torch_card, "PyTorch", "Not installed")
+            self._set_card(self.gpu_card, "Accelerator", "Not checked")
+            return
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            info = probe_python(self.env_python)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if info.get("error"):
+            self._set_card(self.python_card, "Environment", info["error"])
+            return
+        self._set_card(self.python_card, "Python", info.get("python", "Unknown"))
+        self._set_card(
+            self.heretic_card,
+            "Heretic",
+            info.get("heretic") or "Not installed",
+        )
+        self._set_card(self.torch_card, "PyTorch", info.get("torch") or "Not installed")
+        devices = info.get("devices", [])
+        if info.get("cuda") and devices:
+            gpu_text = "\n".join(
+                f"{d['name']} · {d['vram_gb']} GB VRAM" for d in devices
+            )
+        elif info.get("torch") and not info.get("cuda"):
+            gpu_text = "CUDA unavailable · CPU mode only"
+        else:
+            gpu_text = "Install PyTorch to check accelerator"
+        self._set_card(self.gpu_card, "Accelerator", gpu_text)
+        self.last_probe = info
+
+    def _set_card(self, card: QFrame, title: str, value: str) -> None:
+        labels = card.findChildren(QLabel)
+        if labels:
+            labels[0].setText(title.upper())
+        card.value_label.setText(value)  # type: ignore[attr-defined]
+
+    def create_environment(self) -> None:
+        self._update_env_path()
+        if sys.version_info < (3, 10):
+            QMessageBox.critical(self, "Python too old", "Heretic UI requires Python 3.10 or later.")
+            return
+        if self.env_python.exists():
+            choice = QMessageBox.question(
+                self, "Environment exists",
+                f"A Python environment already exists at:\n{self.env_path}\n\nReuse it?",
+            )
+            if choice != QMessageBox.StandardButton.Yes:
+                return
+            self.refresh_environment()
+            return
+        self.env_path.parent.mkdir(parents=True, exist_ok=True)
+        self._start_install_command(
+            sys.executable, ["-m", "venv", str(self.env_path)],
+            f"Creating virtual environment at {self.env_path}",
+        )
+
+    def install_torch(self) -> None:
+        self._update_env_path()
+        if not self.env_python.exists():
+            QMessageBox.warning(self, "Create environment first", "Create the isolated Python environment before installing PyTorch.")
+            return
+        args_text = self.torch_args.text().strip()
+        if not args_text:
+            QMessageBox.warning(self, "PyTorch command is empty", "Enter the package arguments from the official PyTorch selector.")
+            return
+        try:
+            package_args = shlex.split(args_text, posix=(os.name != "nt"))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid package arguments", str(exc))
+            return
+        self._start_install_command(
+            str(self.env_python), ["-m", "pip", "install", *package_args],
+            "Installing PyTorch",
+        )
+
+    def install_heretic(self) -> None:
+        self._update_env_path()
+        if not self.env_python.exists():
+            QMessageBox.warning(self, "Create environment first", "Create the isolated Python environment before installing Heretic.")
+            return
+        source = self.install_source.currentData()
+        if source == "pypi":
+            package = ["-U", "heretic-llm"]
+        elif source == "github":
+            package = ["git+https://github.com/p-e-w/heretic.git"]
+            QMessageBox.warning(
+                self, "Archived source",
+                "The upstream GitHub repository was archived on 28 November 2026. "
+                "This installs the frozen source snapshot, not a stream of future updates.",
+            )
+        else:
+            package = ["git+https://codeberg.org/p-e-w/heretic.git"]
+            QMessageBox.information(
+                self, "Mirror installation",
+                "This uses the Codeberg source mirror supplied by the Heretic project. "
+                "The UI cannot guarantee that the mirror has newer commits than the archived upstream.",
+            )
+        self._start_install_command(
+            str(self.env_python), ["-m", "pip", "install", *package],
+            "Installing Heretic",
+        )
+
+    def _start_install_command(self, program: str, arguments: list[str], label: str) -> None:
+        if self.install_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Installer busy", "An installation command is already running.")
+            return
+        self.install_log.appendPlainText(f"> {program} {' '.join(arguments)}")
+        self.install_log.appendPlainText(label + "…")
+        self.install_process.setProgram(program)
+        self.install_process.setArguments(arguments)
+        self.install_process.setWorkingDirectory(str(Path.home()))
+        self.install_process.start()
+        if not self.install_process.waitForStarted(5000):
+            self.install_log.appendPlainText("Could not start process: " + self.install_process.errorString())
+
+    def _install_output(self) -> None:
+        data = bytes(self.install_process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self.install_log.moveCursor(self.install_log.textCursor().MoveOperation.End)
+        self.install_log.insertPlainText(data)
+        self.install_log.ensureCursorVisible()
+
+    def _install_finished(self, code: int, status: QProcess.ExitStatus) -> None:
+        self.install_log.appendPlainText(f"\nInstaller finished with exit code {code}.")
+        self.refresh_environment()
+
+    def _install_error(self, error: QProcess.ProcessError) -> None:
+        self.install_log.appendPlainText("Process error: " + self.install_process.errorString())
+
+    def _update_estimate(self, value: float) -> None:
+        if value <= 0:
+            self.estimate_label.setText(
+                "Rule of thumb from the tutorial: about 2.5 GB VRAM per billion parameters without quantization."
+            )
+        else:
+            estimate = value * 2.5
+            self.estimate_label.setText(
+                f"Rough unquantized estimate: about {estimate:.1f} GB VRAM. Actual use varies by model and settings."
+            )
+
+    def _run_values(self) -> dict[str, Any]:
+        return {
+            "dtype": self.dtype.currentData(),
+            "quantization": self.quantization.currentData(),
+            "modifier": self.modifier.currentData(),
+            "n_trials": self.trials.value(),
+            "n_startup_trials": self.startup_trials.value(),
+            "batch_size": self.batch_size.value(),
+            "max_batch_size": self.max_batch_size.value(),
+            "max_response_length": self.response_length.value(),
+            "offload": self.offload.isChecked(),
+            "system_prompt": self.system_prompt.text(),
+        }
+
+    def start_run(self) -> None:
+        self._update_env_path()
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Run active", "A Heretic process is already running.")
+            return
+        model = self.model_edit.text().strip()
+        if not model:
+            QMessageBox.warning(self, "Model required", "Enter a Hugging Face model ID or local model folder.")
+            return
+        if not self.env_python.exists():
+            QMessageBox.warning(self, "Environment missing", "Create the Heretic environment first.")
+            self.nav.setCurrentRow(1)
+            return
+
+        info = probe_python(self.env_python)
+        if info.get("error"):
+            QMessageBox.critical(self, "Environment check failed", info["error"])
+            return
+        if not info.get("heretic"):
+            QMessageBox.warning(self, "Heretic not installed", "Install Heretic in the selected environment first.")
+            self.nav.setCurrentRow(1)
+            return
+        if not info.get("torch"):
+            QMessageBox.warning(self, "PyTorch not installed", "Install PyTorch in the selected environment first.")
+            self.nav.setCurrentRow(1)
+            return
+        if not info.get("cuda"):
+            answer = QMessageBox.warning(
+                self, "CUDA unavailable",
+                "PyTorch cannot currently see a CUDA GPU. Heretic can run on CPU, but upstream warns this is orders of magnitude slower. Continue anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        workspace = Path(self.workspace_edit.text()).expanduser()
+        workspace.mkdir(parents=True, exist_ok=True)
+        run_name = f"{clean_slug(Path(model).name if Path(model).exists() else model)}_{datetime.now():%Y%m%d_%H%M%S}"
+        run_dir = workspace / run_name
+        run_dir.mkdir(parents=True, exist_ok=False)
+        (run_dir / "checkpoints").mkdir()
+        config = build_heretic_config(self._run_values())
+        config_path = run_dir / "config.toml"
+        config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
+        (run_dir / "heretic-ui-run.json").write_text(
+            json.dumps({"model": model, "environment": info, "config": config}, indent=2),
+            encoding="utf-8",
+        )
+        self.current_run_dir = run_dir
+        self.open_workspace_button.setEnabled(True)
+        self.run_log.clear()
+        self.stdout_buffer = ""
+        self.progress.setValue(0)
+        self.phase_label.setText("Starting Heretic…")
+        self.trial_label.setText(f"Workspace: {run_dir}")
+        self.nav.setCurrentRow(3)
+
+        runner = Path(__file__).with_name("runner.py")
+        self.run_process.setWorkingDirectory(str(run_dir))
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUTF8", "1")
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("HERETIC_CONFIG_FILE", str(config_path))
+        self.run_process.setProcessEnvironment(env)
+        self.run_process.setProgram(str(self.env_python))
+        self.run_process.setArguments(["-u", str(runner), "--model", model])
+        self.run_process.start()
+        if not self.run_process.waitForStarted(5000):
+            QMessageBox.critical(self, "Could not start Heretic", self.run_process.errorString())
+            self.phase_label.setText("Failed to start")
+            return
+        self.stop_button.setEnabled(True)
+        self.start_button.setEnabled(False)
+        self.append_run_log(f"Workspace: {run_dir}")
+        self.append_run_log(f"Heretic version: {info.get('heretic')} · PyTorch: {info.get('torch')}")
+
+    def _run_output(self) -> None:
+        chunk = bytes(self.run_process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self.stdout_buffer += chunk
+        while "\n" in self.stdout_buffer:
+            line, self.stdout_buffer = self.stdout_buffer.split("\n", 1)
+            line = line.rstrip("\r")
+            if PROMPT_MARKER in line:
+                payload = line.split(PROMPT_MARKER, 1)[1]
+                try:
+                    event = json.loads(payload)
+                except json.JSONDecodeError:
+                    self.append_run_log("[UI bridge] Could not decode prompt event: " + payload)
+                else:
+                    QTimer.singleShot(0, lambda ev=event: self._handle_prompt(ev))
+            else:
+                self._handle_log_line(line)
+        if self.stdout_buffer.startswith(PROMPT_MARKER):
+            return
+
+    def _handle_log_line(self, line: str) -> None:
+        clean = ANSI_RE.sub("", line)
+        if not clean.strip():
+            self.append_run_log("")
+            return
+        self.append_run_log(clean)
+        for token, label in PHASES:
+            if token.lower() in clean.lower():
+                self.phase_label.setText(label)
+                break
+        match = TRIAL_RE.search(clean)
+        if match:
+            current, total = int(match.group(1)), int(match.group(2))
+            self.progress.setRange(0, max(1, total))
+            self.progress.setValue(current)
+            self.trial_label.setText(f"Trial {current} of {total}")
+        if "Estimated remaining time:" in clean or "Elapsed time:" in clean:
+            self.trial_label.setText(clean.strip())
+
+    def _handle_prompt(self, event: dict[str, Any]) -> None:
+        if self.run_process.state() == QProcess.ProcessState.NotRunning:
+            return
+        dialog = PromptDialog(event, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        response = dialog.response if accepted else {"cancel": True}
+        self.run_process.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.run_process.waitForBytesWritten(1000)
+
+    def append_run_log(self, text: str) -> None:
+        self.run_log.appendPlainText(text)
+        self.run_log.ensureCursorVisible()
+
+    def _run_finished(self, code: int, status: QProcess.ExitStatus) -> None:
+        if self.stdout_buffer.strip():
+            self._handle_log_line(self.stdout_buffer.rstrip("\r"))
+            self.stdout_buffer = ""
+        self.stop_button.setEnabled(False)
+        self.start_button.setEnabled(True)
+        if code == 0:
+            self.phase_label.setText("Process completed")
+            self.progress.setValue(100)
+        else:
+            self.phase_label.setText(f"Process ended (exit code {code})")
+        self.append_run_log(f"\nHeretic process exited with code {code}.")
+        if self.current_run_dir:
+            self.append_run_log(f"Run files: {self.current_run_dir}")
+
+    def _run_error(self, error: QProcess.ProcessError) -> None:
+        self.append_run_log("Process error: " + self.run_process.errorString())
+        self.phase_label.setText("Process error")
+
+    def stop_run(self) -> None:
+        if self.run_process.state() == QProcess.ProcessState.NotRunning:
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Stop Heretic",
+            "This forcibly stops the Heretic process. Completed trials are checkpointed by Heretic, "
+            "but the currently running trial may be lost. Stop now?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.run_process.kill()
+            self.phase_label.setText("Stopping…")
+
+    def open_workspace(self) -> None:
+        if not self.current_run_dir or not self.current_run_dir.exists():
+            return
+        if sys.platform == "win32":
+            os.startfile(str(self.current_run_dir))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(self.current_run_dir)])
+        else:
+            subprocess.Popen(["xdg-open", str(self.current_run_dir)])
+
+    def closeEvent(self, event: Any) -> None:
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            answer = QMessageBox.warning(
+                self, "Heretic is still running",
+                "Closing the UI will stop the active Heretic process. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.run_process.kill()
+            self.run_process.waitForFinished(3000)
+        event.accept()
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName("ManicPanic82")
+    window = MainWindow()
+    window.show()
+    raise SystemExit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
