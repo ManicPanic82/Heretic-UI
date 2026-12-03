@@ -474,6 +474,7 @@ class MainWindow(QMainWindow):
         self.install_source.addItem("PyPI stable release (recommended)", "pypi")
         self.install_source.addItem("GitHub source snapshot (archived)", "github")
         self.install_source.addItem("Codeberg mirror", "codeberg")
+        self.install_source.addItem("Extracted release folder…", "local")
         form.addRow("Heretic source", self.install_source)
         layout.addLayout(form)
 
@@ -926,13 +927,20 @@ class MainWindow(QMainWindow):
                 "The upstream GitHub repository was archived on 28 November 2026. "
                 "This installs the frozen source snapshot, not a stream of future updates.",
             )
-        else:
+        elif source == "codeberg":
             package = ["git+https://codeberg.org/p-e-w/heretic.git"]
             QMessageBox.information(
                 self, "Mirror installation",
                 "This uses the Codeberg source mirror supplied by the Heretic project. "
-                "The UI cannot guarantee that the mirror has newer commits than the archived upstream.",
+                "Check the installed version after setup; the UI only supports Heretic 2.x.",
             )
+        else:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Choose extracted Heretic release folder", str(Path.home())
+            )
+            if not folder:
+                return
+            package = [folder]
         self._start_install_command(
             str(self.env_python), ["-m", "pip", "install", *package],
             "Installing Heretic",
