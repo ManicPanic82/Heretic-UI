@@ -12,6 +12,7 @@ license = "MIT"
 dependencies = [
   "PySide6-Essentials>=6.8",
   "tomli-w>=1.2",
+  "psutil>=6.0",
   "tomli>=2.0; python_version < '3.11'",
 ]
 
