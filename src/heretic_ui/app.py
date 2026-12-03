@@ -1361,11 +1361,18 @@ class MainWindow(QMainWindow):
                 errors="replace", timeout=2, check=False,
             )
             if result.returncode == 0 and result.stdout.strip():
-                first = result.stdout.strip().splitlines()[0].split(",")
-                if len(first) >= 5:
-                    name, utilization, used, total, temperature = [value.strip() for value in first[:5]]
-                    self._set_card(self.gpu_metric, "GPU", f"{name} · {utilization}%")
-                    self._set_card(self.vram_metric, "GPU memory", f"{used}/{total} MiB · {temperature}°C")
+                gpu_lines = []
+                memory_lines = []
+                for line in result.stdout.strip().splitlines():
+                    fields = [value.strip() for value in line.split(",")]
+                    if len(fields) < 5:
+                        continue
+                    name, utilization, used, total, temperature = fields[:5]
+                    gpu_lines.append(f"{name} · {utilization}%")
+                    memory_lines.append(f"{used}/{total} MiB · {temperature}°C")
+                if gpu_lines:
+                    self._set_card(self.gpu_metric, "GPU", "\n".join(gpu_lines))
+                    self._set_card(self.vram_metric, "GPU memory", "\n".join(memory_lines))
                     return
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -1502,7 +1509,7 @@ class MainWindow(QMainWindow):
 
     def _handle_log_line(self, line: str) -> None:
         clean = ANSI_RE.sub("", line)
-        if re.search(r"(Traceback \\(most recent call last\\)|\\bError:|Configuration contains \\d+ errors|No optimization objectives configured)", clean, re.IGNORECASE):
+        if re.search(r"(Traceback \(most recent call last\)|\bError:|Configuration contains \d+ errors|No optimization objectives configured)", clean, re.IGNORECASE):
             self.process_had_error = True
         if not clean.strip():
             self.append_run_log("")
