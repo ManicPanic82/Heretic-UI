@@ -67,3 +67,13 @@ def validate_config_shape(config: Any) -> list[str]:
     ):
         issues.append("n_trials must be a positive integer.")
     return issues
+
+
+def is_supported_torch(version: str | None) -> bool:
+    """Heretic's documented minimum is PyTorch 2.6."""
+    if not version:
+        return False
+    match = re.match(r"^(\d+)\.(\d+)", version.strip())
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (2, 6)
