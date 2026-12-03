@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -850,6 +851,18 @@ class MainWindow(QMainWindow):
             labels[0].setText(title.upper())
         card.value_label.setText(value)  # type: ignore[attr-defined]
 
+    def _python_bootstrap(self) -> tuple[str, list[str]] | None:
+        if not getattr(sys, "frozen", False):
+            return sys.executable, []
+        if os.name == "nt":
+            launcher = shutil.which("py")
+            if launcher:
+                return launcher, ["-3"]
+        python = shutil.which("python")
+        if python:
+            return python, []
+        return None
+
     def create_environment(self) -> None:
         self._update_env_path()
         if sys.version_info < (3, 10):
@@ -864,9 +877,18 @@ class MainWindow(QMainWindow):
                 return
             self.refresh_environment()
             return
+        bootstrap = self._python_bootstrap()
+        if bootstrap is None:
+            QMessageBox.critical(
+                self, "Python 3 not found",
+                "The packaged Heretic UI needs an installed Python 3.10+ interpreter to create the separate Heretic environment. "
+                "Install Python from python.org and enable the Python Launcher, then retry.",
+            )
+            return
+        program, prefix_args = bootstrap
         self.env_path.parent.mkdir(parents=True, exist_ok=True)
         self._start_install_command(
-            sys.executable, ["-m", "venv", str(self.env_path)],
+            program, [*prefix_args, "-m", "venv", str(self.env_path)],
             f"Creating virtual environment at {self.env_path}",
         )
 
@@ -1038,7 +1060,7 @@ class MainWindow(QMainWindow):
             return
         workspace = Path(self.workspace_edit.text()).expanduser()
         self.history_list.clear()
-        records = discover_runs(workspace)
+        records = discover_runs(workspace.resolve())
         for folder in records:
             try:
                 metadata = load_run_metadata(folder)
