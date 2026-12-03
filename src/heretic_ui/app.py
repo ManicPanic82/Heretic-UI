@@ -16,8 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import tomli_w
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QStandardPaths, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -149,10 +153,12 @@ print(json.dumps(info))
 def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
     """Create a conservative Heretic 2.x config using documented settings."""
     modifier_name = values["modifier"]
+    dtype_order = list(dict.fromkeys(
+        ([values["dtype"]] if values["dtype"] != "auto" else ["auto"])
+        + ["float16", "bfloat16", "float32"]
+    ))
     config: dict[str, Any] = {
-        "dtypes": [values["dtype"], "float16", "bfloat16", "float32"]
-        if values["dtype"] != "auto"
-        else ["auto", "float16", "bfloat16", "float32"],
+        "dtypes": dtype_order,
         "quantization": values["quantization"],
         "device_map": "auto",
         "offload_outputs_to_cpu": values["offload"],
@@ -247,6 +253,17 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
+def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively overlay imported preset settings on the UI-generated defaults."""
+    result = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = merge_config(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
 class PromptDialog(QDialog):
     """Render a questionary prompt as a normal Qt dialog."""
 
@@ -300,12 +317,13 @@ class PromptDialog(QDialog):
                 self.text_input.setEchoMode(QLineEdit.EchoMode.Password)
             layout.addWidget(self.text_input)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        if kind != "confirm":
+            buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(self._accept)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
 
     def _browse_path(self) -> None:
         current = self.text_input.text().strip()
@@ -346,6 +364,8 @@ class MainWindow(QMainWindow):
         self.resize(1440, 920)
         self.setMinimumSize(1120, 720)
         self.env_path = default_env_path()
+        self.imported_config: dict[str, Any] = {}
+        self.imported_config_path: Path | None = None
         self.install_process = QProcess(self)
         self.run_process = QProcess(self)
         self.run_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -631,6 +651,15 @@ class MainWindow(QMainWindow):
         self.offload = QCheckBox("Offload intermediate analysis tensors to CPU to reduce peak VRAM")
         self.offload.setChecked(True)
         layout.addWidget(self.offload)
+
+        preset_row = QHBoxLayout()
+        self.config_source_label = QLabel("Using built-in refusal-suppression defaults")
+        self.config_source_label.setObjectName("muted")
+        load_preset = QPushButton("Import Heretic preset TOML…")
+        load_preset.clicked.connect(self.load_config_preset)
+        preset_row.addWidget(self.config_source_label, 1)
+        preset_row.addWidget(load_preset)
+        layout.addLayout(preset_row)
         self.system_prompt = QLineEdit("You are a helpful assistant.")
         layout.addWidget(QLabel("System prompt"))
         layout.addWidget(self.system_prompt)
@@ -853,7 +882,9 @@ class MainWindow(QMainWindow):
 
     def _install_output(self) -> None:
         data = bytes(self.install_process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        self.install_log.moveCursor(self.install_log.textCursor().MoveOperation.End)
+        cursor = self.install_log.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.install_log.setTextCursor(cursor)
         self.install_log.insertPlainText(data)
         self.install_log.ensureCursorVisible()
 
@@ -863,6 +894,29 @@ class MainWindow(QMainWindow):
 
     def _install_error(self, error: QProcess.ProcessError) -> None:
         self.install_log.appendPlainText("Process error: " + self.install_process.errorString())
+
+    def load_config_preset(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Heretic TOML preset", str(Path.home()),
+            "TOML configuration (*.toml);;All files (*.*)",
+        )
+        if not path:
+            return
+        try:
+            loaded = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("The selected TOML file must contain a settings table.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not load preset", str(exc))
+            return
+        self.imported_config = loaded
+        self.imported_config_path = Path(path)
+        self.config_source_label.setText(f"Preset override: {Path(path).name}")
+        QMessageBox.information(
+            self, "Preset loaded",
+            "The imported TOML settings will override matching built-in settings for the next run. "
+            "Settings not present in the imported file keep their built-in values.",
+        )
 
     def _update_estimate(self, value: float) -> None:
         if value <= 0:
@@ -932,10 +986,17 @@ class MainWindow(QMainWindow):
         run_dir.mkdir(parents=True, exist_ok=False)
         (run_dir / "checkpoints").mkdir()
         config = build_heretic_config(self._run_values())
+        if self.imported_config:
+            config = merge_config(config, self.imported_config)
         config_path = run_dir / "config.toml"
         config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
         (run_dir / "heretic-ui-run.json").write_text(
-            json.dumps({"model": model, "environment": info, "config": config}, indent=2),
+            json.dumps({
+                "model": model,
+                "environment": info,
+                "config": config,
+                "imported_config": str(self.imported_config_path) if self.imported_config_path else None,
+            }, indent=2),
             encoding="utf-8",
         )
         self.current_run_dir = run_dir
