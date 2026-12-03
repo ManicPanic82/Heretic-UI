@@ -22,7 +22,7 @@ def test_detects_heretic_v2_and_rejects_other_major_versions():
 def test_checkpoint_path_matches_heretic_filename_sanitization(tmp_path: Path):
     result = heretic_checkpoint_path(tmp_path, "Qwen/Qwen3.5-4B")
 
-    assert result == tmp_path / "checkpoints" / "Qwen--Qwen3.5-4B.jsonl"
+    assert result == tmp_path / "checkpoints" / "Qwen--Qwen3--5-4B.jsonl"
 
 
 def test_discover_runs_returns_newest_first(tmp_path: Path):
