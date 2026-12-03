@@ -24,6 +24,7 @@ from .runtime import (
     heretic_checkpoint_path,
     is_heretic_v2,
     load_run_metadata,
+    is_supported_torch,
 )
 try:
     import tomllib
@@ -1060,25 +1061,37 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Cannot read run", str(exc))
             return
-        config_path = folder / "config.toml"
-        if not config_path.is_file():
-            QMessageBox.critical(self, "Configuration missing", f"No config.toml exists in {folder}")
-            return
-        model = metadata["model"]
         info = self._check_heretic_environment()
         if not info:
             return
-        checkpoint = heretic_checkpoint_path(folder, model)
-        if not checkpoint.is_file():
-            answer = QMessageBox.warning(
-                self, "No checkpoint found",
-                "This folder has no matching Heretic checkpoint. Continuing will start a new optimization "
-                "using the saved configuration, not resume completed trials. Continue?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+
+        mode = metadata.get("mode", "run")
+        model = metadata["model"]
+        if mode == "reproduce":
+            manifest = metadata.get("manifest")
+            if not manifest or not Path(manifest).is_file():
+                QMessageBox.critical(self, "Manifest missing", "The reproduce.json manifest recorded for this run could not be found.")
                 return
+            args = ["--reproduce", str(manifest)]
+            config_path = None
+        else:
+            config_path = folder / "config.toml"
+            if not config_path.is_file():
+                QMessageBox.critical(self, "Configuration missing", f"No config.toml exists in {folder}")
+                return
+            checkpoint = heretic_checkpoint_path(folder, model)
+            if not checkpoint.is_file():
+                answer = QMessageBox.warning(
+                    self, "No checkpoint found",
+                    "This folder has no matching Heretic checkpoint. Continuing will start a new optimization "
+                    "using the saved configuration, not resume completed trials. Continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            args = ["--model", model]
+
         self.current_metadata = metadata
         metadata["status"] = "running"
         metadata["last_started_at"] = datetime.now().astimezone().isoformat()
@@ -1086,11 +1099,12 @@ class MainWindow(QMainWindow):
         self._launch_runner(
             model=model,
             run_dir=folder,
-            args=["--model", model],
+            args=args,
             config_path=config_path,
             info=info,
-            process_kind="run",
+            process_kind=mode,
         )
+        self.refresh_history()
 
     def start_reproduction(self) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
@@ -1181,6 +1195,14 @@ class MainWindow(QMainWindow):
             return None
         if not info.get("torch"):
             QMessageBox.warning(self, "PyTorch not installed", "Install PyTorch 2.6 or later first.")
+            self.nav.setCurrentRow(1)
+            return None
+        if not is_supported_torch(str(info.get("torch"))):
+            QMessageBox.critical(
+                self, "PyTorch version too old",
+                f"Heretic 2.x requires PyTorch 2.6 or later. Detected {info.get('torch')}. "
+                "Update PyTorch in the isolated environment before continuing.",
+            )
             self.nav.setCurrentRow(1)
             return None
         return info
@@ -1374,6 +1396,7 @@ class MainWindow(QMainWindow):
         config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
         self.current_metadata = {
             "model": model,
+            "mode": "run",
             "heretic_version": info.get("heretic"),
             "torch_version": info.get("torch"),
             "environment": info,
