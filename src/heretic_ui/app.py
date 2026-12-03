@@ -935,14 +935,366 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Could not load preset", str(exc))
             return
+        issues = validate_config_shape(loaded)
+        if issues:
+            QMessageBox.warning(self, "Preset compatibility warning", "\\n\\n".join(issues))
         self.imported_config = loaded
         self.imported_config_path = Path(path)
         self.config_source_label.setText(f"Preset override: {Path(path).name}")
+        self.refresh_config_editor()
         QMessageBox.information(
             self, "Preset loaded",
             "The imported TOML settings will override matching built-in settings for the next run. "
             "Settings not present in the imported file keep their built-in values.",
         )
+
+    def _compose_config(self) -> dict[str, Any]:
+        config = build_heretic_config(self._run_values())
+        if self.imported_config:
+            config = merge_config(config, self.imported_config)
+        return config
+
+    def _mark_config_editor_manual(self) -> None:
+        self.config_editor_manual = True
+        if hasattr(self, "config_editor_status"):
+            self.config_editor_status.setText("Custom TOML edits detected. Regenerate to discard them.")
+
+    def refresh_config_editor(self) -> None:
+        if not hasattr(self, "config_editor"):
+            return
+        config = self._compose_config()
+        self.config_editor.blockSignals(True)
+        self.config_editor.setPlainText(tomli_w.dumps(config))
+        self.config_editor.blockSignals(False)
+        self.config_editor_manual = False
+        if hasattr(self, "config_editor_status"):
+            source = self.imported_config_path.name if self.imported_config_path else "built-in defaults"
+            self.config_editor_status.setText(f"Generated from New Run settings · {source}")
+
+    def validate_config_editor(self) -> bool:
+        try:
+            config = tomllib.loads(self.config_editor.toPlainText())
+        except Exception as exc:
+            QMessageBox.critical(self, "Invalid TOML", str(exc))
+            return False
+        issues = validate_config_shape(config)
+        if issues:
+            QMessageBox.warning(
+                self, "Configuration needs attention",
+                "\n\n".join(issues)
+                + "\n\nPlugin class names and dataset columns are checked by Heretic when the run starts.",
+            )
+            return False
+        QMessageBox.information(
+            self, "Configuration looks valid",
+            "The TOML syntax and common Heretic 2.x structural checks passed. "
+            "Heretic will perform the authoritative settings and plugin validation at startup.",
+        )
+        return True
+
+    def save_config_editor(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Heretic configuration", "config.toml", "TOML configuration (*.toml)"
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".toml":
+            target = target.with_suffix(".toml")
+        target.write_text(self.config_editor.toPlainText(), encoding="utf-8")
+        self.config_editor_status.setText(f"Saved {target}")
+
+    def refresh_history(self) -> None:
+        if not hasattr(self, "history_list") or not hasattr(self, "workspace_edit"):
+            return
+        workspace = Path(self.workspace_edit.text()).expanduser()
+        self.history_list.clear()
+        records = discover_runs(workspace)
+        for folder in records:
+            try:
+                metadata = load_run_metadata(folder)
+                model = metadata.get("model", "Unknown model")
+                status = metadata.get("status", "saved")
+                checkpoint = heretic_checkpoint_path(folder, model).is_file()
+                marker = "checkpoint available" if checkpoint else "no checkpoint"
+                item = QListWidgetItem(f"{folder.name}\n{model} · {status} · {marker}")
+            except Exception as exc:
+                item = QListWidgetItem(f"{folder.name}\nMetadata error: {exc}")
+            item.setData(Qt.ItemDataRole.UserRole, str(folder))
+            self.history_list.addItem(item)
+        self.history_status.setText(
+            f"{len(records)} run folder(s) found in {workspace}"
+            if records else f"No saved runs found in {workspace}"
+        )
+        self._history_selection_changed()
+
+    def _selected_history_dir(self) -> Path | None:
+        if not hasattr(self, "history_list"):
+            return None
+        items = self.history_list.selectedItems()
+        if not items:
+            return None
+        return Path(str(items[0].data(Qt.ItemDataRole.UserRole)))
+
+    def _history_selection_changed(self) -> None:
+        folder = self._selected_history_dir()
+        if hasattr(self, "history_resume"):
+            self.history_resume.setEnabled(folder is not None)
+            self.history_open.setEnabled(folder is not None)
+
+    def open_selected_history_folder(self) -> None:
+        folder = self._selected_history_dir()
+        if folder is None or not folder.exists():
+            return
+        self._open_folder(folder)
+
+    def resume_selected_run(self) -> None:
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Run active", "Stop or finish the active Heretic process first.")
+            return
+        folder = self._selected_history_dir()
+        if folder is None:
+            return
+        try:
+            metadata = load_run_metadata(folder)
+        except Exception as exc:
+            QMessageBox.critical(self, "Cannot read run", str(exc))
+            return
+        config_path = folder / "config.toml"
+        if not config_path.is_file():
+            QMessageBox.critical(self, "Configuration missing", f"No config.toml exists in {folder}")
+            return
+        model = metadata["model"]
+        info = self._check_heretic_environment()
+        if not info:
+            return
+        checkpoint = heretic_checkpoint_path(folder, model)
+        if not checkpoint.is_file():
+            answer = QMessageBox.warning(
+                self, "No checkpoint found",
+                "This folder has no matching Heretic checkpoint. Continuing will start a new optimization "
+                "using the saved configuration, not resume completed trials. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.current_metadata = metadata
+        metadata["status"] = "running"
+        metadata["last_started_at"] = datetime.now().astimezone().isoformat()
+        (folder / "heretic-ui-run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        self._launch_runner(
+            model=model,
+            run_dir=folder,
+            args=["--model", model],
+            config_path=config_path,
+            info=info,
+            process_kind="run",
+        )
+
+    def start_reproduction(self) -> None:
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Run active", "Stop or finish the active Heretic process first.")
+            return
+        manifest, _ = QFileDialog.getOpenFileName(
+            self, "Select Heretic reproduce.json", str(Path.home()),
+            "Reproduction manifest (reproduce.json);;JSON files (*.json)",
+        )
+        if not manifest:
+            return
+        info = self._check_heretic_environment()
+        if not info:
+            return
+        workspace = Path(self.workspace_edit.text()).expanduser()
+        workspace.mkdir(parents=True, exist_ok=True)
+        run_dir = workspace / f"reproduce_{datetime.now():%Y%m%d_%H%M%S}"
+        run_dir.mkdir(parents=True)
+        self.current_metadata = {
+            "model": f"reproduction: {Path(manifest).name}",
+            "mode": "reproduce",
+            "manifest": manifest,
+            "status": "running",
+            "created_at": datetime.now().astimezone().isoformat(),
+        }
+        (run_dir / "heretic-ui-run.json").write_text(
+            json.dumps(self.current_metadata, indent=2), encoding="utf-8"
+        )
+        self._launch_runner(
+            model=self.current_metadata["model"],
+            run_dir=run_dir,
+            args=["--reproduce", manifest],
+            config_path=None,
+            info=info,
+            process_kind="reproduce",
+        )
+
+    def collect_reproducibles(self) -> None:
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Run active", "Stop or finish the active Heretic process first.")
+            return
+        target = QFileDialog.getExistingDirectory(
+            self, "Choose Grimoire collection folder", str(Path.home())
+        )
+        if not target:
+            return
+        info = self._check_heretic_environment()
+        if not info:
+            return
+        folder = Path(target).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        self.current_metadata = {
+            "model": "Heretic Grimoire collection",
+            "mode": "collect-reproducibles",
+            "status": "running",
+            "created_at": datetime.now().astimezone().isoformat(),
+        }
+        self._launch_runner(
+            model="Grimoire collection",
+            run_dir=folder,
+            args=["--collect-reproducibles", str(folder)],
+            config_path=None,
+            info=info,
+            process_kind="collect",
+        )
+
+    def _check_heretic_environment(self) -> dict[str, Any] | None:
+        self._update_env_path()
+        if not self.env_python.exists():
+            QMessageBox.warning(self, "Environment missing", "Create the Heretic environment first.")
+            self.nav.setCurrentRow(1)
+            return None
+        info = probe_python(self.env_python)
+        if info.get("error"):
+            QMessageBox.critical(self, "Environment check failed", info["error"])
+            return None
+        if not info.get("heretic"):
+            QMessageBox.warning(self, "Heretic not installed", "Install Heretic 2.x in the selected environment.")
+            self.nav.setCurrentRow(1)
+            return None
+        version = info.get("heretic")
+        if not is_heretic_v2(version):
+            QMessageBox.critical(
+                self, "Unsupported Heretic version",
+                f"This UI targets Heretic 2.x, but the selected environment contains {version}. "
+                "Install heretic-llm>=2.0,<3.0 in the isolated environment.",
+            )
+            return None
+        if not info.get("torch"):
+            QMessageBox.warning(self, "PyTorch not installed", "Install PyTorch 2.6 or later first.")
+            self.nav.setCurrentRow(1)
+            return None
+        return info
+
+    def _launch_runner(
+        self,
+        model: str,
+        run_dir: Path,
+        args: list[str],
+        config_path: Path | None,
+        info: dict[str, Any],
+        process_kind: str,
+    ) -> None:
+        self.current_run_dir = run_dir
+        self.active_process_kind = process_kind
+        self.active_log_path = run_dir / "heretic-ui.log"
+        self.open_workspace_button.setEnabled(True)
+        self.run_log.clear()
+        self.stdout_buffer = ""
+        self.progress.setValue(0)
+        self.phase_label.setText("Starting Heretic…")
+        self.trial_label.setText(f"{process_kind}: {model}")
+        self.nav.setCurrentRow(4)
+
+        runner = Path(__file__).with_name("runner.py")
+        self.run_process.setWorkingDirectory(str(run_dir))
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUTF8", "1")
+        env.insert("PYTHONUNBUFFERED", "1")
+        if config_path:
+            env.insert("HERETIC_CONFIG_FILE", str(config_path))
+        else:
+            env.remove("HERETIC_CONFIG_FILE")
+        self.run_process.setProcessEnvironment(env)
+        self.run_process.setProgram(str(self.env_python))
+        self.run_process.setArguments(["-u", str(runner), *args])
+        if os.name == "nt" and hasattr(self.run_process, "setCreateProcessArgumentsModifier"):
+            def configure_process_group(process_arguments: Any) -> None:
+                process_arguments.flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+            self.run_process.setCreateProcessArgumentsModifier(configure_process_group)
+        self.run_process.start()
+        if not self.run_process.waitForStarted(5000):
+            QMessageBox.critical(self, "Could not start Heretic", self.run_process.errorString())
+            self.phase_label.setText("Failed to start")
+            return
+        self.stop_button.setEnabled(True)
+        self.start_button.setEnabled(False)
+        self.append_run_log(f"Workspace: {run_dir}")
+        self.append_run_log(f"Heretic v{info.get('heretic')} · PyTorch {info.get('torch')}")
+        self.append_run_log(f"Started: {' '.join(args)}")
+
+    def _send_interrupt(self) -> None:
+        if self.run_process.state() == QProcess.ProcessState.NotRunning:
+            return
+        pid = int(self.run_process.processId())
+        try:
+            if os.name == "nt":
+                os.kill(pid, signal.CTRL_BREAK_EVENT)
+            else:
+                os.kill(pid, signal.SIGINT)
+            self.phase_label.setText("Interrupt requested · waiting for Heretic to finish the current step")
+        except (OSError, AttributeError):
+            self.run_process.terminate()
+            self.phase_label.setText("Termination requested")
+        self.stop_button.setEnabled(False)
+        QTimer.singleShot(15000, self._force_stop_if_running)
+
+    def _force_stop_if_running(self) -> None:
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            self.append_run_log("Graceful stop timed out; forcing process termination.")
+            self.run_process.kill()
+
+    def _update_hardware_metrics(self) -> None:
+        if not hasattr(self, "cpu_metric"):
+            return
+        try:
+            cpu = psutil.cpu_percent(interval=None)
+            ram = psutil.virtual_memory()
+            self._set_card(self.cpu_metric, "CPU", f"{cpu:.0f}%")
+            self._set_card(
+                self.ram_metric, "System memory",
+                f"{ram.percent:.0f}% · {ram.used / (1024 ** 3):.1f}/{ram.total / (1024 ** 3):.1f} GB",
+            )
+        except Exception:
+            pass
+        try:
+            result = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=2, check=False,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                first = result.stdout.strip().splitlines()[0].split(",")
+                if len(first) >= 5:
+                    name, utilization, used, total, temperature = [value.strip() for value in first[:5]]
+                    self._set_card(self.gpu_metric, "GPU", f"{name} · {utilization}%")
+                    self._set_card(self.vram_metric, "GPU memory", f"{used}/{total} MiB · {temperature}°C")
+                    return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        self._set_card(self.gpu_metric, "GPU", "Not available via nvidia-smi")
+        self._set_card(self.vram_metric, "GPU memory", "Not available")
+
+    def _open_folder(self, folder: Path) -> None:
+        if sys.platform == "win32":
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)])
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
 
     def _update_estimate(self, value: float) -> None:
         if value <= 0:
