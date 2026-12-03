@@ -949,27 +949,33 @@ class MainWindow(QMainWindow):
             self, "Import Heretic TOML preset", str(Path.home()),
             "TOML configuration (*.toml);;All files (*.*)",
         )
-        if not path:
-            return
+        if path:
+            self._load_config_preset_path(Path(path), show_dialog=True)
+
+    def _load_config_preset_path(self, path: Path, show_dialog: bool = True) -> None:
         try:
-            loaded = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+            loaded = tomllib.loads(path.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
-                raise ValueError("The selected TOML file must contain a settings table.")
+                raise ValueError("The selected TOML file must contain a top-level settings table.")
         except Exception as exc:
             QMessageBox.critical(self, "Could not load preset", str(exc))
             return
         issues = validate_config_shape(loaded)
         if issues:
-            QMessageBox.warning(self, "Preset compatibility warning", "\\n\\n".join(issues))
+            QMessageBox.warning(
+                self, "Preset compatibility warning", "\\n\\n".join(issues)
+            )
         self.imported_config = loaded
-        self.imported_config_path = Path(path)
-        self.config_source_label.setText(f"Preset override: {Path(path).name}")
+        self.imported_config_path = path
+        self.config_source_label.setText(f"Preset override: {path.name}")
         self.refresh_config_editor()
-        QMessageBox.information(
-            self, "Preset loaded",
-            "The imported TOML settings will override matching built-in settings for the next run. "
-            "Settings not present in the imported file keep their built-in values.",
-        )
+        self._save_user_settings()
+        if show_dialog:
+            QMessageBox.information(
+                self, "Preset loaded",
+                "The imported TOML settings will override matching built-in settings for the next run. "
+                "Settings not present in the imported file keep their built-in values.",
+            )
 
     def _compose_config(self) -> dict[str, Any]:
         config = build_heretic_config(self._run_values())
