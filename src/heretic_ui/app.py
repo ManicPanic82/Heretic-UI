@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 from datetime import datetime
@@ -16,7 +17,14 @@ from pathlib import Path
 from typing import Any
 
 import tomli_w
-from .configuration import build_heretic_config, merge_config
+import psutil
+from .configuration import build_heretic_config, merge_config, validate_config_shape
+from .runtime import (
+    discover_runs,
+    heretic_checkpoint_path,
+    is_heretic_v2,
+    load_run_metadata,
+)
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -259,6 +267,11 @@ class MainWindow(QMainWindow):
         self.install_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.stdout_buffer = ""
         self.current_run_dir: Path | None = None
+        self.current_metadata: dict[str, Any] = {}
+        self.active_log_path: Path | None = None
+        self.active_process_kind = "run"
+        self.config_editor_manual = False
+        self._closing_after_interrupt = False
         self._setup_ui()
         self.install_process.readyReadStandardOutput.connect(self._install_output)
         self.install_process.finished.connect(self._install_finished)
@@ -267,6 +280,10 @@ class MainWindow(QMainWindow):
         self.run_process.finished.connect(self._run_finished)
         self.run_process.errorOccurred.connect(self._run_error)
         self.refresh_environment()
+        self.hardware_timer = QTimer(self)
+        self.hardware_timer.timeout.connect(self._update_hardware_metrics)
+        self.hardware_timer.start(2000)
+        self._update_hardware_metrics()
 
     @property
     def env_python(self) -> Path:
@@ -288,7 +305,7 @@ class MainWindow(QMainWindow):
         self.nav = QListWidget()
         self.nav.setObjectName("navigation")
         self.pages = QStackedWidget()
-        names = ["Overview", "Install", "New Run", "Run Monitor"]
+        names = ["Overview", "Install", "New Run", "Advanced Config", "Run Monitor", "Run History", "Reproduction Tools"]
         for name in names:
             self.nav.addItem(QListWidgetItem(name))
         side_layout.addWidget(self.nav, 1)
@@ -300,7 +317,10 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._overview_page())
         self.pages.addWidget(self._install_page())
         self.pages.addWidget(self._run_page())
+        self.pages.addWidget(self._advanced_page())
         self.pages.addWidget(self._monitor_page())
+        self.pages.addWidget(self._history_page())
+        self.pages.addWidget(self._tools_page())
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.nav.setCurrentRow(0)
 
