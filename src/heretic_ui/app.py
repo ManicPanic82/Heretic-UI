@@ -328,6 +328,8 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self.pages, 1)
         self.setCentralWidget(root)
         self.setStyleSheet(self._stylesheet())
+        self.refresh_config_editor()
+        self.refresh_history()
 
     def _stylesheet(self) -> str:
         return """
@@ -609,6 +611,113 @@ class MainWindow(QMainWindow):
         page.setLayout(layout)
         return page
 
+    def _advanced_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Advanced configuration",
+            "Edit the complete Heretic 2.x TOML settings, including scorers, datasets, modifier parameters, memory limits and custom plugins.",
+        )
+        row = QHBoxLayout()
+        generate = QPushButton("Regenerate from basic settings")
+        generate.clicked.connect(self.refresh_config_editor)
+        validate = QPushButton("Validate TOML")
+        validate.clicked.connect(self.validate_config_editor)
+        import_button = QPushButton("Import preset…")
+        import_button.clicked.connect(self.load_config_preset)
+        save_button = QPushButton("Save TOML…")
+        save_button.clicked.connect(self.save_config_editor)
+        row.addWidget(generate)
+        row.addWidget(validate)
+        row.addWidget(import_button)
+        row.addWidget(save_button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.config_editor_status = QLabel("Generated configuration. Edit freely, then validate before running.")
+        self.config_editor_status.setObjectName("muted")
+        layout.addWidget(self.config_editor_status)
+        self.config_editor = QPlainTextEdit()
+        self.config_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.config_editor.setFont(QFont("Consolas", 9))
+        self.config_editor.setPlaceholderText("Heretic 2.x config.toml will appear here…")
+        self.config_editor.textChanged.connect(self._mark_config_editor_manual)
+        layout.addWidget(self.config_editor, 1)
+        page.setLayout(layout)
+        return page
+
+    def _history_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Run history",
+            "Reopen past run folders and resume Heretic checkpoints without losing previous trial results.",
+        )
+        row = QHBoxLayout()
+        self.history_refresh = QPushButton("Refresh")
+        self.history_refresh.clicked.connect(self.refresh_history)
+        self.history_open = QPushButton("Open folder")
+        self.history_open.clicked.connect(self.open_selected_history_folder)
+        self.history_resume = QPushButton("Resume / view results")
+        self.history_resume.setObjectName("primary")
+        self.history_resume.clicked.connect(self.resume_selected_run)
+        row.addWidget(self.history_refresh)
+        row.addWidget(self.history_open)
+        row.addWidget(self.history_resume)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.history_status = QLabel("Choose a run workspace on the New Run page, then refresh.")
+        self.history_status.setObjectName("muted")
+        layout.addWidget(self.history_status)
+        self.history_list = QListWidget()
+        self.history_list.itemSelectionChanged.connect(self._history_selection_changed)
+        self.history_list.itemDoubleClicked.connect(lambda _item: self.open_selected_history_folder())
+        layout.addWidget(self.history_list, 1)
+        page.setLayout(layout)
+        return page
+
+    def _tools_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Reproduction tools",
+            "Heretic 2.x can reproduce published models from a manifest and collect the distributed Heretic Grimoire.",
+        )
+        reproduce_card = QFrame()
+        reproduce_card.setObjectName("card")
+        reproduce_layout = QVBoxLayout(reproduce_card)
+        title = QLabel("Reproduce a model")
+        title.setStyleSheet("font-size:17px; font-weight:700;")
+        reproduce_layout.addWidget(title)
+        text = QLabel(
+            "Select a reproduce.json manifest from a Heretic model repository or a local archive. "
+            "Heretic checks the environment and re-creates the modified model without repeating the original optimization."
+        )
+        text.setWordWrap(True)
+        text.setObjectName("muted")
+        reproduce_layout.addWidget(text)
+        reproduce_button = QPushButton("Choose reproduce.json…")
+        reproduce_button.setObjectName("primary")
+        reproduce_button.clicked.connect(self.start_reproduction)
+        reproduce_layout.addWidget(reproduce_button)
+        layout.addWidget(reproduce_card)
+
+        collect_card = QFrame()
+        collect_card.setObjectName("card")
+        collect_layout = QVBoxLayout(collect_card)
+        collect_title = QLabel("Collect Heretic Grimoire manifests")
+        collect_title.setStyleSheet("font-size:17px; font-weight:700;")
+        collect_layout.addWidget(collect_title)
+        collect_text = QLabel(
+            "Fetch publicly available reproduce.json files from Heretic model repositories into a local append-only collection."
+        )
+        collect_text.setWordWrap(True)
+        collect_text.setObjectName("muted")
+        collect_layout.addWidget(collect_text)
+        collect_button = QPushButton("Choose collection folder…")
+        collect_button.clicked.connect(self.collect_reproducibles)
+        collect_layout.addWidget(collect_button)
+        layout.addWidget(collect_card)
+        layout.addStretch(1)
+        page.setLayout(layout)
+        return page
+
     def _monitor_page(self) -> QWidget:
         page = QWidget()
         layout = self._page_header(
@@ -618,6 +727,16 @@ class MainWindow(QMainWindow):
         self.phase_label = QLabel("Idle")
         self.phase_label.setStyleSheet("font-size:18px; font-weight:700;")
         layout.addWidget(self.phase_label)
+        metrics = QGridLayout()
+        self.cpu_metric = self._card("CPU", "Checking…")
+        self.ram_metric = self._card("System memory", "Checking…")
+        self.gpu_metric = self._card("GPU", "Not detected")
+        self.vram_metric = self._card("GPU memory", "Not detected")
+        metrics.addWidget(self.cpu_metric, 0, 0)
+        metrics.addWidget(self.ram_metric, 0, 1)
+        metrics.addWidget(self.gpu_metric, 0, 2)
+        metrics.addWidget(self.vram_metric, 0, 3)
+        layout.addLayout(metrics)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
