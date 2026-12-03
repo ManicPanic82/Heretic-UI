@@ -116,3 +116,28 @@ def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, An
             result[key] = value
     return result
 
+
+
+def validate_config_shape(config: Any) -> list[str]:
+    """Catch common v1 files and invalid v2 settings before launching the engine."""
+    if not isinstance(config, dict):
+        return ["The TOML document must contain a top-level settings table."]
+    issues: list[str] = []
+    if isinstance(config.get("modifier"), str):
+        issues.append(
+            "This looks like a Heretic 1.x configuration: 'modifier' is a string. "
+            "Heretic 1.x configuration files are not compatible with Heretic 2.x."
+        )
+    if "modifiers" in config and not isinstance(config["modifiers"], list):
+        issues.append("'modifiers' must be an array of plugin configuration tables.")
+    if "scorers" in config and not isinstance(config["scorers"], list):
+        issues.append("'scorers' must be an array of scorer configuration tables.")
+    if isinstance(config.get("modifiers"), list) and len(config["modifiers"]) != 1:
+        issues.append("Heretic 2.x currently supports exactly one modifier per run.")
+    if config.get("quantization") not in (None, "none", "bnb_4bit"):
+        issues.append("quantization must be 'none' or 'bnb_4bit'.")
+    if "n_trials" in config and (
+        not isinstance(config["n_trials"], int) or config["n_trials"] < 1
+    ):
+        issues.append("n_trials must be a positive integer.")
+    return issues
