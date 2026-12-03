@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "Native PySide6 desktop interface for Heretic"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
-  "PySide6>=6.8",
+  "PySide6-Essentials>=6.8",
   "tomli-w>=1.2",
   "tomli>=2.0; python_version < '3.11'",
 ]
