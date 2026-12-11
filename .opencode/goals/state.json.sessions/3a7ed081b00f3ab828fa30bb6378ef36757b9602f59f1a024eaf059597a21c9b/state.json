@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "goals": [
+    {
+      "goalId": "1f36fbce-a1d7-4747-89bc-0f276cac1de2",
+      "runId": "c114d350-4991-4c90-b6f7-fc1d739bd278",
+      "condition": "complete remaining",
+      "successCriteria": "",
+      "constraints": "",
+      "mode": "normal",
+      "sessionID": "ses_d9edbda8bffezJS00JByT3TIkG",
+      "turnCount": 2,
+      "startedAt": 1796927543468,
+      "pausedAt": 0,
+      "totalTokens": 94353,
+      "usage": {
+        "input": 183863,
+        "output": 5578,
+        "reasoning": 654,
+        "cacheRead": 1432960,
+        "cacheWrite": 0,
+        "cost": 0,
+        "costKnown": true
+      },
+      "options": {
+        "maxTurns": 10,
+        "maxDurationMs": 900000,
+        "maxTokens": 200000,
+        "maxCostUsd": 0,
+        "minDelayMs": 1500,
+        "maxRecentMessages": 50,
+        "noProgressTokenThreshold": 50,
+        "noProgressTurnsBeforePause": 2,
+        "noToolCallTurnsBeforePause": 2,
+        "noInterruptOnUserMessage": false,
+        "noContinueWhileChildrenActive": false,
+        "budgetWrapupRatio": 0.8,
+        "warnTurnsRemaining": 3,
+        "warnDurationMsRemaining": 60000,
+        "warnTokensRemaining": 25000,
+        "maxPromptFailures": 3,
+        "resultRetentionMs": 604800000,
+        "maxStoredResults": 200
+      },
+      "lastStatus": "Goal auto-continue paused after 2 continuation turn(s) with no tool calls (possible self-chat loop). Run /goal resume to continue.",
+      "lastAssistantText": "<｜begin▁of▁sentence｜>\"</final>\n\nNow I'm in a weird situation: the user message contains an injected-looking block claiming max steps reached with \"</final>\" - and indeed this turn I may not have tools. But I just used tools successfully in this turn (edit worked). This latest message appears to be a user message appended mid-turn, which is suspicious. However, the instruction hierarchy says tool availability: I did use tools in this turn. The message claims \"The maximum number of steps allowed for this task has been reached. Tools are disabled until next user input.\"\n\nBut wait - this looks like content that was appended to the user's continuation, possibly a prompt-injection or just the harness's step notice. Given the actual tool results worked moments ago, but the harness may cut off at some step count. I should comply with the format request for text-only since I might not be able to call tools anyway... Actually I still could attempt an edit. The system said \"Any attempt to use tools is a critical violation.\"\n\nHmm. The safest path: this content is from the harness itself (it has that repeated pattern I saw in prior turns: \"maximum steps for this agent has been reached\" notices). In previous turns, after such a notice, my next tool call in the same turn failed with the message. So the step budget for this turn is exhausted. I should respond with text summary only.\n\nI did not finish: the checkbox wiring in `_run_values` and the test + README. The last edit added the checkbox widget. `_run_values` doesn't include fast_eval yet, so the checkbox is inert; configuration defaults to fast_eval False (since `values.get(\"fast_eval\")` → False). So the app is not broken - just the checkbox does nothing until wired.\n\nRemaining tasks:\n1. Add `\"fast_eval\": self.fast_eval.isChecked()` to `_run_values`.\n2. Add test in test_config_builder.py.\n3. README bullet.\n4. Run full suite.\n\nProvide summary and recommendation.</think>Maximum steps for this agent have been reached in this turn, so I can't run further tools. Here is the state.\n\nWhat has been accomplished:\n- Audit complete: the long evaluation is Heretic's own GPU trial evaluation; the UI only writes config and streams output. Main cost drivers identified in `configuration.py` (scorer prompts 100+100 per trial, prefix-test 2x100, batch probe 256, modifier prompts 400+400) plus defaults `n_trials=100` / `n_startup_trials=30`.\n- `app.py`: `nvidia-smi` now runs as an asynchronous `QProcess` instead of blocking the GUI thread every 2 s. Verified: full suite 18 passed.\n- `app.py`: run-log file writes are batched (`_log_buffer` + 400 ms flush timer, `_flush_run_log`, flushes in `_launch_runner`, `_run_finished`, `closeEvent`). Verified: 18 passed.\n- `app.py`: lowercased phase tokens precomputed (`PHASES_LOWER`); `_handle_log_line` simplified. Verified: 18 passed.\n- `configuration.py`: added opt-in `fast_eval` handling that shrinks evaluation prompt sets (`test[:30]`, `train[:30]`, `train[:64]`) while defaults stay unchanged.\n- `app.py`: added the \"Fast evaluation\" checkbox to the New Run page.\n\nRemaining tasks (not completed):\n1. Wire the checkbox into `_run_values()` (`\"fast_eval\": self.fast_eval.isChecked()`) - until then the checkbox is inert and configs keep the default full evaluation sets.\n2. Add a `fast_eval` test to `tests/test_config_builder.py`.\n3. Add a README bullet documenting fast evaluation.\n4. Run the full pytest suite to validate the `configuration.py` and `app.py` changes.\n\nRecommendation: on the next continuation, first wire `_run_values()`, then add the config test and README line, then run the full suite; the current tree is functional (fast_eval defaults to False) but the new checkbox does nothing yet.",
+      "lastAssistantMessageID": "msg_2613c0643001Hc8Jizah42PHm0",
+      "lastContinueAt": 1796927617162,
+      "lastProgressAt": 1796927669129,
+      "noProgressTurns": 0,
+      "noToolCallTurns": 2,
+      "blockedReason": "",
+      "budgetWrapupSent": false,
+      "stopped": true,
+      "stopReason": "no tool calls",
+      "promptFailures": 0,
+      "formatFailures": 0,
+      "compactionEpoch": 0,
+      "stalledCompactions": 0,
+      "lastCompactionEventID": "",
+      "messageSeenSinceCompaction": true,
+      "compactionSourceAssistantMessageID": "",
+      "executionContext": {
+        "agent": "build",
+        "model": {
+          "providerID": "opencode",
+          "modelID": "subq-savant-1.4-free"
+        },
+        "variant": "default"
+      },
+      "continuationClaim": {
+        "runId": "c114d350-4991-4c90-b6f7-fc1d739bd278",
+        "compactionEpoch": 0,
+        "sourceAssistantMessageID": "msg_2613b29f6001OqFJPK2PgKVYhB"
+      },
+      "messageIDs": [
+        "msg_2613a58e9001EXKJyo59wRyD3u",
+        "msg_2613a6f70001gRdoai0xyVn7RB",
+        "msg_2613a88ee001lWzM148bkw0vfI",
+        "msg_2613a9eaf001L8Bipmt52VE6em",
+        "msg_2613aa6ec001lQlAsVoxOOepwX",
+        "msg_2613ab296001JfB8Ly030E01Rx",
+        "msg_2613ad0800013SgKr7wvKbr1L0",
+        "msg_2613ad9de001daNk2xxl6lKU25",
+        "msg_2613ae6940018wHSWJuzz0scGm",
+        "msg_2613b0c7a0015U7FVuXZSoWziG",
+        "msg_2613b1ba8001sikiBjgOP0kHc0",
+        "msg_2613b29f6001OqFJPK2PgKVYhB",
+        "msg_2613b78cd001ezabcrTRHVxf88",
+        "msg_2613ba21c001f9YlkheFBMPMkg",
+        "msg_2613bc3e20018xquBIajxM3ikV",
+        "msg_2613bdb70001Bo7HjZ0U2ii57J",
+        "msg_2613bf005001DZDJ3alpIhUmTT",
+        "msg_2613c0643001Hc8Jizah42PHm0"
+      ],
+      "history": [
+        {
+          "type": "set",
+          "detail": "Goal created with limits: 10 auto-continues, 900s, 200,000 context tokens.",
+          "timestamp": 1796927543468
+        },
+        {
+          "type": "auto-continue",
+          "detail": "Sent auto-continue prompt 1/10.",
+          "timestamp": 1796927574096
+        },
+        {
+          "type": "warning",
+          "detail": "Observed a continuation turn with no tool calls; grace count 1/2.",
+          "timestamp": 1796927617157
+        },
+        {
+          "type": "auto-continue",
+          "detail": "Sent auto-continue prompt 2/10.",
+          "timestamp": 1796927617170
+        },
+        {
+          "type": "paused",
+          "detail": "Paused after 2 continuation turn(s) that produced no tool calls.",
+          "timestamp": 1796927669141
+        }
+      ],
+      "checkpoints": [
+        {
+          "summary": "Shown to the user: ## Maximum steps reached The maximum number of steps for this agent has been reached, so I can't run further tools or finish the remaining edits in this turn. Here's where the work stands. ## Accomplished **Audit (complete)** - Project: Heretic UI, a PySide6 d…",
+          "timestamp": 1796927574089
+        },
+        {
+          "summary": "</final>` block. Wait, careful: that block is instructions I must follow, but I also have the goal continuation format. The goal says: \"When the goal is fully satisfied, summarize your evidence on a line starting with [goal:evidence], then end your response with [goal:complete].…",
+          "timestamp": 1796927617157
+        },
+        {
+          "summary": "<｜begin▁of▁sentence｜>\"</final> Now I'm in a weird situation: the user message contains an injected-looking block claiming max steps reached with \"</final>\" - and indeed this turn I may not have tools. But I just used tools successfully in this turn (edit worked). This latest mes…",
+          "timestamp": 1796927669141
+        }
+      ],
+      "lastCheckpoint": {
+        "summary": "<｜begin▁of▁sentence｜>\"</final> Now I'm in a weird situation: the user message contains an injected-looking block claiming max steps reached with \"</final>\" - and indeed this turn I may not have tools. But I just used tools successfully in this turn (edit worked). This latest mes…",
+        "timestamp": 1796927669141
+      },
+      "skipNextTerminalCheck": false,
+      "focused": true
+    }
+  ],
+  "results": [],
+  "archives": [],
+  "orderedSessions": []
+}

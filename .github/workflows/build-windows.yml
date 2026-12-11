@@ -1,0 +1,63 @@
+name: Build Windows desktop app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Heretic UI and packager
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install "pyinstaller>=6.0"
+      - name: Build Windows application
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name HereticUI --paths src --collect-all PySide6 --collect-all shiboken6 --add-data "src/heretic_ui/runner.py;heretic_ui" src/HereticUI.py
+      - name: Smoke-test the frozen desktop executable
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $runner = "dist/HereticUI/_internal/heretic_ui/runner.py"
+          if (-not (Test-Path $runner)) {
+            throw "Packaged Heretic runner is missing: $runner"
+          }
+          $exe = (Resolve-Path "dist/HereticUI/HereticUI.exe").Path
+          $process = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 8
+          $process.Refresh()
+          if ($process.HasExited) {
+            throw "The packaged Heretic UI exited during startup with code $($process.ExitCode)."
+          }
+          Stop-Process -Id $process.Id -Force
+      - name: Add documentation and create archive
+        shell: pwsh
+        run: |
+          Copy-Item README.md dist/HereticUI/README.md
+          if (Test-Path dist/HereticUI-Windows.zip) {
+            Remove-Item dist/HereticUI-Windows.zip -Force
+          }
+          Compress-Archive -Path dist/HereticUI -DestinationPath dist/HereticUI-Windows.zip
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: HereticUI-Windows
+          path: dist/HereticUI-Windows.zip
+          if-no-files-found: error
+          retention-days: 30

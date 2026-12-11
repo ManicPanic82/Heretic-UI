@@ -1,0 +1,222 @@
+{
+  "version": 1,
+  "goals": [
+    {
+      "goalId": "89c04fff-d3e3-4975-8b2d-3dee3f33f614",
+      "runId": "befa34ee-d886-4207-afd3-0a3f3d77da10",
+      "condition": "complete everything",
+      "successCriteria": "",
+      "constraints": "",
+      "mode": "normal",
+      "sessionID": "ses_d9b5447aaffeNAu3WTkevnKbn0",
+      "turnCount": 0,
+      "startedAt": 1797020257303,
+      "pausedAt": 0,
+      "totalTokens": 261889,
+      "usage": {
+        "input": 636772,
+        "output": 6873,
+        "reasoning": 1614,
+        "cacheRead": 3028992,
+        "cacheWrite": 0,
+        "cost": 0,
+        "costKnown": true
+      },
+      "options": {
+        "maxTurns": 10,
+        "maxDurationMs": 900000,
+        "maxTokens": 200000,
+        "maxCostUsd": 0,
+        "minDelayMs": 1500,
+        "maxRecentMessages": 50,
+        "noProgressTokenThreshold": 50,
+        "noProgressTurnsBeforePause": 2,
+        "noToolCallTurnsBeforePause": 2,
+        "noInterruptOnUserMessage": false,
+        "noContinueWhileChildrenActive": false,
+        "budgetWrapupRatio": 0.8,
+        "warnTurnsRemaining": 3,
+        "warnDurationMsRemaining": 60000,
+        "warnTokensRemaining": 25000,
+        "maxPromptFailures": 3,
+        "resultRetentionMs": 604800000,
+        "maxStoredResults": 200
+      },
+      "lastStatus": "Goal paused after user interruption. Run /goal resume to continue.",
+      "lastAssistantText": "</think:6124c78e>**MAXIMUM STEPS REACHED** - Tool use is disabled until your next message. Here is the complete status.\n\n## Summary of Work Completed\n\n### 1. Dataset fix (verified working)\n- Replaced all `mlabonne/*` → `heretic-org/*` in `configuration.py` defaults and `config.toml`\n- Added `normalize_dataset_names()` for imported presets\n- Verified in a real run: \"200 prompts loaded\", passed the prior crash point\n\n### 2. Trials fix (verified)\n- Wired `apply_ui_controls()` into `_compose_config()` so UI values override preset values (`n_trials = 3` wins over 10)\n\n### 3. Merge & Export feature (implemented)\n- \"Merge & Export\" button on Run History + `merge_and_export_selected_run()` using Heretic CLI flags\n\n### 4. Crash hardening (defensive, unverified)\n- faulthandler enabled in `main()`; held QRunnable/QObject/callback references to prevent GC-induced shiboken6 crashes\n\n### 5. CUDA fix (verified + pushed)\n- `supported_cuda_devices()` detects GPUs below sm_6.0 and sets `CUDA_VISIBLE_DEVICES`; wired into `_launch_runner()`\n\n### 6. Git pushes\n- `f261acd`, `feb789d`, `1e3666c` (upstream pull), `5afd59e` — all pushed; local `main` in sync with remote\n\n### 7. Bundled presets (pushed)\n- Downloaded all 8 official upstream TOML presets into `src/heretic_ui/presets/`\n- Added `PROFILE_LABELS`, `presets_dir()`, `available_presets()` helpers to `configuration.py`\n- Added `available_presets` to imports in `app.py`\n\n### 8. Last actions before step limit (IN PROGRESS, NOT validated)\n- Began wiring a preset picker into the New Run page: added the helper functions and import, but **did not yet add the QComboBox widget or its handler method**\n\n## Remaining Tasks (Not Completed)\n\n1. **Finish the preset picker UI** — add a QComboBox on the New Run page populated from `available_presets()`, with a handler that loads the selected preset via `_load_config_preset_path()`; the import was added but the widget/method are missing\n2. **Validate picker changes** — compile + tests; note the current import of `available_presets` is unused, which is harmless but incomplete\n3. **Git commit/push** the picker changes once done\n4. **GUI-dependent verification** (blocked without user driving the UI):\n   - Reproduce/confirm the shiboken6 crash fix\n   - Merge & Export end-to-end on a real checkpoint\n   - Full 3-trial run end-to-end\n   - Confirm bitsandbytes CUDA fix resolves the \"named symbol not found\" error\n\n## Recommendations (Next Steps)\n\n1. Add the preset picker: in `_run_page()`, replace/augment the `preset_row` with a QComboBox containing labels from `available_presets()` plus \"Import custom TOML…\"; connect `currentIndexChanged` to a handler that calls `_load_config_preset_path(path, show_dialog=True)`.\n2. Run `compileall` + `pytest` (24 passed, 1 skipped baseline) and commit+push.\n3. For the GUI-dependent items, coordinate with the user to run the app and report results — those cannot be verified autonomously.",
+      "lastAssistantMessageID": "msg_266c1b202001kZ0YY14niNsBYc",
+      "lastContinueAt": 0,
+      "lastProgressAt": 1797023015212,
+      "noProgressTurns": 0,
+      "noToolCallTurns": 0,
+      "blockedReason": "",
+      "budgetWrapupSent": true,
+      "stopped": true,
+      "stopReason": "user interrupted",
+      "promptFailures": 0,
+      "formatFailures": 0,
+      "compactionEpoch": 0,
+      "stalledCompactions": 0,
+      "lastCompactionEventID": "",
+      "messageSeenSinceCompaction": true,
+      "compactionSourceAssistantMessageID": "",
+      "executionContext": {
+        "agent": "build",
+        "model": {
+          "providerID": "opencode",
+          "modelID": "hy4-flash-free"
+        },
+        "variant": "default"
+      },
+      "continuationClaim": null,
+      "messageIDs": [
+        "msg_266c0f40a001GfrQLu1x4DmK1g",
+        "msg_266c10c7b001ozIUdwVS8Rx3Vl",
+        "msg_266c1695c001n7AvKyUIDTPd8t",
+        "msg_266c1806e001Z44QKneUqgHNPH",
+        "msg_266c19b18001krOuqLOYw1B7CS",
+        "msg_266c1b202001kZ0YY14niNsBYc",
+        "msg_266c217e40018V1vwjC2ruS9wz",
+        "msg_266c23878001sLJue5nrHb8x27",
+        "msg_266c24fb4001sRNgZYzOr6Ggw1",
+        "msg_266c2859d001PeDp0p6kqJ48X3",
+        "msg_266c2aad7001err8KC0bR1j7ND",
+        "msg_266c78a050017uUtfqfJ0eJM6Y",
+        "msg_266c8aee5001X3x8rxdib40rnd",
+        "msg_266cf4881001m5BNxJFKrE8Yaa",
+        "msg_266cf51d1001veAzO0VrVSwZA3",
+        "msg_266cf58b7001ajt5jabiWzO7q1",
+        "msg_266cf5ea2001MjqE4r72gRTde2",
+        "msg_266cf6f5d0011932bfWk0504TT",
+        "msg_266cf9877001MPqcPuvz0qv7jt",
+        "msg_266cffe57001ppRnqb9FZpMcSb",
+        "msg_266d009a4001WAUkB4qb1WtSwN",
+        "msg_266d01226001hUsAdwsmkfVG7F",
+        "msg_266d03771001quDW9kycpsbBwy",
+        "msg_266d0469c001WveGpd83sSmGGy",
+        "msg_266eb0513001ESS1ph00jY3Dz5"
+      ],
+      "history": [
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797013318106
+        },
+        {
+          "type": "budget-wrapup",
+          "detail": "Budget threshold reached; sending final handoff prompt.",
+          "timestamp": 1797013352694
+        },
+        {
+          "type": "budget-wrapup",
+          "detail": "Sent a final handoff request near the context token budget.",
+          "timestamp": 1797013352709
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797013437590
+        },
+        {
+          "type": "budget-wrapup",
+          "detail": "Budget threshold reached; sending final handoff prompt.",
+          "timestamp": 1797013491491
+        },
+        {
+          "type": "budget-wrapup",
+          "detail": "Sent a final handoff request near the context token budget.",
+          "timestamp": 1797013491532
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797013563660
+        },
+        {
+          "type": "budget-wrapup",
+          "detail": "Budget threshold reached; sending final handoff prompt.",
+          "timestamp": 1797013609043
+        },
+        {
+          "type": "budget-wrapup",
+          "detail": "Sent a final handoff request near the context token budget.",
+          "timestamp": 1797013609061
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797014147265
+        },
+        {
+          "type": "limit",
+          "detail": "max context tokens reached (200,000); requested a final handoff.",
+          "timestamp": 1797014217260
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797014253802
+        },
+        {
+          "type": "limit",
+          "detail": "max context tokens reached (200,000); requested a final handoff.",
+          "timestamp": 1797014318665
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797014398970
+        },
+        {
+          "type": "limit",
+          "detail": "max context tokens reached (200,000); requested a final handoff.",
+          "timestamp": 1797014428455
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797014498507
+        },
+        {
+          "type": "limit",
+          "detail": "max context tokens reached (200,000); requested a final handoff.",
+          "timestamp": 1797014547190
+        },
+        {
+          "type": "resumed",
+          "detail": "Resumed via agent tool with a fresh local budget window.",
+          "timestamp": 1797020257303
+        },
+        {
+          "type": "limit",
+          "detail": "max context tokens reached (200,000); requested a final handoff.",
+          "timestamp": 1797020325769
+        },
+        {
+          "type": "paused",
+          "detail": "Paused after OpenCode reported that the active turn was aborted.",
+          "timestamp": 1797020651585
+        }
+      ],
+      "checkpoints": [
+        {
+          "summary": "<think:6124c78e></think:6124c78e>**MAXIMUM STEPS REACHED** - Tool use is disabled until your next message. Here is the full status: ## Summary of Work Completed ### 1. Dataset fix (fully verified working) - `configuration.py`: replaced all `mlabonne/*` → `heretic-org/*` in built…",
+          "timestamp": 1797013609026
+        },
+        {
+          "summary": "</think:6124c78e>**MAXIMUM STEPS REACHED** - Tool use is disabled until your next message. Here is the complete status. ## Summary of Work Completed ### 1. Dataset fix (verified working) - Replaced all `mlabonne/*` → `heretic-org/*` in `configuration.py` defaults and `config.tom…",
+          "timestamp": 1797020325762
+        }
+      ],
+      "lastCheckpoint": {
+        "summary": "</think:6124c78e>**MAXIMUM STEPS REACHED** - Tool use is disabled until your next message. Here is the complete status. ## Summary of Work Completed ### 1. Dataset fix (verified working) - Replaced all `mlabonne/*` → `heretic-org/*` in `configuration.py` defaults and `config.tom…",
+        "timestamp": 1797020325762
+      },
+      "skipNextTerminalCheck": false,
+      "focused": true
+    }
+  ],
+  "results": [],
+  "archives": [],
+  "orderedSessions": []
+}

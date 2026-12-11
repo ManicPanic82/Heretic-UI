@@ -1,0 +1,68 @@
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QLabel,
+    QVBoxLayout,
+)
+
+from heretic_ui.app import MainWindow
+
+
+def test_main_window_builds_all_pages_and_controls():
+    app = QApplication.instance() or QApplication([])
+    app.setApplicationName("Heretic UI Tests")
+    app.setOrganizationName("Tests")
+
+    window = MainWindow()
+
+    assert window.nav.count() == 7
+    assert window.pages.count() == 7
+    assert window.progress.value() == 0
+    assert window.config_editor.toPlainText()
+    assert window.history_list.count() >= 0
+    window.fast_eval.setChecked(True)
+    assert window._run_values()["fast_eval"] is True
+    window.fast_eval.setChecked(False)
+    window.config_editor.setPlainText(
+        'custom_top_level = "preserved"\\n' + window.config_editor.toPlainText()
+    )
+    window.config_editor_manual = True
+    window.speed_profile_combo.setCurrentIndex(1)
+    assert window.config_editor_manual is True
+    assert 'custom_top_level = "preserved"' in window.config_editor.toPlainText()
+    assert window.trials.value() == 10
+    assert window.startup_trials.value() == 5
+    assert window.fast_eval.isChecked() is True
+    window.speed_profile_combo.setCurrentIndex(2)
+    assert window.trials.value() == 50
+    assert window.startup_trials.value() == 15
+    window.speed_profile_combo.setCurrentIndex(3)
+    assert window.trials.value() == 100
+    assert window.fast_eval.isChecked() is False
+    window.speed_profile_combo.setCurrentIndex(0)
+
+    dialog = QDialog(window)
+    layout = QVBoxLayout(dialog)
+    intro = QLabel("Will verify 2 dataset split(s):")
+    progress = QLabel("Loading…")
+    layout.addWidget(intro)
+    layout.addWidget(progress)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+    buttons.button(QDialogButtonBox.StandardButton.Close).setEnabled(False)
+    layout.addWidget(buttons)
+
+    window._on_verification_finished(
+        dialog, buttons, progress,
+        [("dataset/a", True, "OK"), ("dataset/b", False, "Not found")],
+    )
+    assert intro.text() == "Will verify 2 dataset split(s):"
+    assert "1/2 succeeded" in progress.text()
+    assert buttons.button(QDialogButtonBox.StandardButton.Close).isEnabled()
+
+    window.close()
+    app.processEvents()
