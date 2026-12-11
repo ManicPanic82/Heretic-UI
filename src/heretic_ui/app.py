@@ -1062,6 +1062,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.trial_label)
         self.run_log = QPlainTextEdit()
         self.run_log.setReadOnly(True)
+        # Keep the live widget bounded; the complete run log is written to disk.
+        self.run_log.setMaximumBlockCount(20_000)
         self.run_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.run_log.setFont(QFont("Consolas", 9))
         layout.addWidget(self.run_log, 1)
@@ -1071,7 +1073,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_run)
         clear = QPushButton("Clear log")
-        clear.clicked.connect(self.run_log.clear)
+        clear.clicked.connect(self.clear_run_log)
         buttons.addWidget(self.stop_button)
         buttons.addWidget(clear)
         buttons.addStretch(1)
@@ -1571,7 +1573,7 @@ class MainWindow(QMainWindow):
                 if isinstance(elapsed, (int, float)):
                     details.append(f"{elapsed / 60:.1f} min")
                 if isinstance(trial_rate, (int, float)):
-                    details.append(f"{trial_rate:.1f} s/trial")
+                    details.append(f"{trial_rate:.1f} s between starts")
                 timing = " · ".join(details)
                 suffix = f" · {timing}" if timing else ""
                 item = QListWidgetItem(
@@ -2625,6 +2627,12 @@ class MainWindow(QMainWindow):
             (json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8")
         )
         self.run_process.waitForBytesWritten(1000)
+
+    def clear_run_log(self) -> None:
+        """Clear visible and queued log output without touching the run's disk log."""
+        self._display_log_timer.stop()
+        self._display_log_buffer.clear()
+        self.run_log.clear()
 
     def append_run_log(self, text: str) -> None:
         # Coalesce bursts of subprocess output to avoid repainting the entire
