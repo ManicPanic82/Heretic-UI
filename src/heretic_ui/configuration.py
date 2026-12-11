@@ -213,6 +213,46 @@ def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[st
             result[key] = generated[key]
         else:
             result.pop(key, None)
+
+    # Fast evaluation is a basic UI control, but its prompt counts are nested.
+    # Update only split values so imported datasets, columns and scorer options
+    # remain intact.
+    if "fast_eval" in values:
+        batch = result.get("batch_size_test_prompts")
+        generated_batch = generated.get("batch_size_test_prompts")
+        if isinstance(batch, dict) and isinstance(generated_batch, dict):
+            batch = dict(batch)
+            batch["split"] = generated_batch["split"]
+            result["batch_size_test_prompts"] = batch
+
+        prefixes = result.get("response_prefix_test_prompts")
+        generated_prefixes = generated.get("response_prefix_test_prompts")
+        if isinstance(prefixes, list) and isinstance(generated_prefixes, list):
+            updated = []
+            for index, item in enumerate(prefixes):
+                if isinstance(item, dict) and index < len(generated_prefixes):
+                    item = dict(item)
+                    item["split"] = generated_prefixes[index]["split"]
+                updated.append(item)
+            result["response_prefix_test_prompts"] = updated
+
+        scorers = result.get("scorer")
+        generated_scorers = generated.get("scorer")
+        if isinstance(scorers, dict) and isinstance(generated_scorers, dict):
+            scorers = dict(scorers)
+            for name, scorer in scorers.items():
+                generated_scorer = generated_scorers.get(name)
+                if not isinstance(scorer, dict) or not isinstance(generated_scorer, dict):
+                    continue
+                prompts = scorer.get("prompts")
+                generated_prompts = generated_scorer.get("prompts")
+                if isinstance(prompts, dict) and isinstance(generated_prompts, dict):
+                    scorer = dict(scorer)
+                    prompts = dict(prompts)
+                    prompts["split"] = generated_prompts["split"]
+                    scorer["prompts"] = prompts
+                    scorers[name] = scorer
+            result["scorer"] = scorers
     return result
 
 
