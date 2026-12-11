@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from typing import Any
 
-TRIAL_RE = re.compile(r"Running trial\\s+(\\d+)\\s+of\\s+(\\d+)", re.IGNORECASE)
+TRIAL_RE = re.compile(r"Running trial\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
 PHASES = (
     ("loading model", "Loading model"),
     ("determining optimal batch size", "Sizing batches"),
