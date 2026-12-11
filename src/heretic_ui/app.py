@@ -1900,6 +1900,7 @@ class MainWindow(QMainWindow):
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
         self.run_profiler = RunProfiler()
+        self._flush_display_log()
         self._flush_run_log()
         self.active_log_path = run_dir / "heretic-ui.log"
         self.process_had_error = False
@@ -2246,6 +2247,7 @@ class MainWindow(QMainWindow):
         self.current_metadata = {
             "model": model,
             "mode": "run",
+            "speed_profile": self.speed_profile_combo.currentData(),
             "heretic_version": info.get("heretic"),
             "torch_version": info.get("torch"),
             "environment": info,
