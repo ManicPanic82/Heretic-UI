@@ -2176,8 +2176,19 @@ class MainWindow(QMainWindow):
         self.trials.setValue(values["n_trials"])
         self.startup_trials.setValue(values["n_startup_trials"])
         self.fast_eval.setChecked(values["fast_eval"])
-        self.config_editor_manual = False
-        self.refresh_config_editor()
+        if self.config_editor_manual:
+            # Keep hand-edited advanced settings while applying only the basic
+            # controls represented by the selected speed profile.
+            try:
+                manual_config = tomllib.loads(self.config_editor.toPlainText())
+                updated = apply_ui_controls(manual_config, self._run_values())
+            except Exception:
+                return
+            self.config_editor.blockSignals(True)
+            self.config_editor.setPlainText(tomli_w.dumps(updated))
+            self.config_editor.blockSignals(False)
+        else:
+            self.refresh_config_editor()
 
     def _run_values(self) -> dict[str, Any]:
         return {
