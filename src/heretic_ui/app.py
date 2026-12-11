@@ -3,6 +3,7 @@
 The UI is a front end only. Model loading, optimization, trial evaluation and
 export remain the responsibility of the independently installed Heretic package.
 """
+
 from __future__ import annotations
 
 import json
@@ -13,13 +14,20 @@ import signal
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import tomli_w
 import psutil
-from .configuration import build_heretic_config, merge_config, validate_config_shape
+from .configuration import (
+    apply_ui_controls,
+    build_heretic_config,
+    merge_config,
+    normalize_dataset_names,
+    validate_config_shape,
+)
 from .runtime import (
     discover_runs,
     heretic_checkpoint_path,
@@ -27,11 +35,21 @@ from .runtime import (
     load_run_metadata,
     is_supported_torch,
 )
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
-from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QSettings, QStandardPaths, QTimer
+from PySide6.QtCore import (
+    QObject,
+    Qt,
+    QProcess,
+    QProcessEnvironment,
+    QSettings,
+    QStandardPaths,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -82,6 +100,7 @@ PHASES = (
     ("Uploading", "Uploading model"),
     ("Running benchmark", "Benchmarking"),
 )
+PHASES_LOWER = tuple((token.lower(), label) for token, label in PHASES)
 
 
 def local_app_data() -> Path:
@@ -106,6 +125,131 @@ def python_in_env(folder: Path) -> Path:
 def clean_slug(value: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-._")
     return (slug or "heretic-model")[:70]
+
+
+class ModelCombo(QComboBox):
+    """Editable model dropdown that keeps the old QLineEdit-style API."""
+
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setMaxVisibleItems(20)
+        self.setAccessibleName("Model")
+        completer = self.completer()
+        if completer is not None:
+            completer.setCompletionMode(completer.CompletionMode.PopupCompletion)
+            completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.view().setMinimumWidth(420)
+        line_edit = self.lineEdit()
+        if line_edit is not None:
+            line_edit.setPlaceholderText(
+                "Select a model, or type a Hugging Face ID or local folder path"
+            )
+
+    def text(self) -> str:
+        return self.currentText().strip()
+
+    def setText(self, value: str) -> None:
+        self.setEditText(value)
+
+
+def huggingface_cached_models() -> list[str]:
+    """Return repo IDs of models already present in the Hugging Face cache."""
+    cache_roots: list[Path] = []
+    hub_cache = os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if hub_cache:
+        cache_roots.append(Path(hub_cache))
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        cache_roots.append(Path(hf_home) / "hub")
+    transformers_cache = os.environ.get("TRANSFORMERS_CACHE")
+    if transformers_cache:
+        cache_roots.append(Path(transformers_cache))
+    cache_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    models: list[str] = []
+    seen: set[str] = set()
+    for root in cache_roots:
+        if not root.is_dir():
+            continue
+        for folder in root.glob("models--*"):
+            name = folder.name[len("models--") :]
+            repo = name.replace("--", "/", 1)
+            if repo and repo not in seen:
+                seen.add(repo)
+                models.append(repo)
+    return sorted(models, key=str.lower)
+
+
+def ollama_models() -> list[str]:
+    """Return the model names reported by `ollama list`, if Ollama is installed."""
+    try:
+        result = subprocess.run(
+            ["ollama", "list"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    names: list[str] = []
+    for line in result.stdout.splitlines()[1:]:
+        parts = line.split()
+        if parts:
+            names.append(parts[0])
+    return sorted(names, key=str.lower)
+
+
+class OllamaLister(QObject):
+    """Runs `ollama list` off the UI thread and delivers the names via a signal."""
+
+    finished = Signal(list)
+
+    def run(self) -> None:
+        self.finished.emit(ollama_models())
+
+
+def supported_cuda_devices(python_path: Path) -> str | None:
+    """Return a comma-separated list of CUDA device indices with compute capability >= 6.0.
+
+    bitsandbytes 4-bit quantization requires sm_60 or newer. Older GPUs (e.g.
+    GTX 980, sm_52) being visible makes bitsandbytes fail with 'named symbol not
+    found'. Returns None when no filtering is needed.
+    """
+    script = r"""
+import json, torch
+supported, total = [], 0
+if torch.cuda.is_available():
+    total = torch.cuda.device_count()
+    for i in range(total):
+        p = torch.cuda.get_device_properties(i)
+        if (p.major, p.minor) >= (6, 0):
+            supported.append(i)
+print(json.dumps({"supported": supported, "total": total}))
+"""
+    try:
+        result = subprocess.run(
+            [str(python_path), "-c", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            return None
+        data = json.loads(result.stdout.strip().splitlines()[-1])
+        indices, total = data["supported"], data["total"]
+        # No filtering needed if every device is supported, or none are.
+        if not indices or len(indices) == total:
+            return None
+        return ",".join(str(i) for i in indices)
+    except Exception:
+        return None
 
 
 def probe_python(python_path: Path) -> dict[str, Any]:
@@ -179,7 +323,9 @@ class PromptDialog(QDialog):
 
         if kind in ("select", "checkbox"):
             self.list_widget = QListWidget()
-            self.list_widget.setMinimumHeight(min(360, max(150, len(event.get("options", [])) * 34)))
+            self.list_widget.setMinimumHeight(
+                min(360, max(150, len(event.get("options", [])) * 34))
+            )
             for option in event.get("options", []):
                 item = QListWidgetItem(str(option.get("title", "")))
                 item.setData(Qt.ItemDataRole.UserRole, int(option.get("index", 0)))
@@ -216,7 +362,8 @@ class PromptDialog(QDialog):
 
         if kind != "confirm":
             buttons = QDialogButtonBox(
-                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+                QDialogButtonBox.StandardButton.Ok
+                | QDialogButtonBox.StandardButton.Cancel
             )
             buttons.accepted.connect(self._accept)
             buttons.rejected.connect(self.reject)
@@ -236,7 +383,9 @@ class PromptDialog(QDialog):
         if kind == "select":
             row = self.list_widget.currentRow()
             if row < 0:
-                QMessageBox.information(self, "Choose an option", "Select an option to continue.")
+                QMessageBox.information(
+                    self, "Choose an option", "Select an option to continue."
+                )
                 return
             self._finish({"index": row})
         elif kind == "checkbox":
@@ -247,7 +396,9 @@ class PromptDialog(QDialog):
                     indices.append(int(item.data(Qt.ItemDataRole.UserRole)))
             self._finish({"indices": indices})
         else:
-            self._finish({"value": self.text_input.text() if hasattr(self, "text_input") else ""})
+            self._finish(
+                {"value": self.text_input.text() if hasattr(self, "text_input") else ""}
+            )
 
     def _finish(self, response: dict[str, Any]) -> None:
         self.response = response
@@ -261,14 +412,25 @@ class MainWindow(QMainWindow):
         self.resize(1440, 920)
         self.setMinimumSize(1120, 720)
         self.user_settings = QSettings("ManicPanic82", APP_NAME)
-        self.env_path = Path(self.user_settings.value("environment_path", str(default_env_path())))
+        self.env_path = Path(
+            self.user_settings.value("environment_path", str(default_env_path()))
+        )
         self.imported_config: dict[str, Any] = {}
         self.imported_config_path: Path | None = None
         self.install_process = QProcess(self)
         self.run_process = QProcess(self)
-        self.run_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self.install_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.run_process.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
+        self.install_process.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
         self.stdout_buffer = ""
+        self._log_buffer: list[str] = []
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.setInterval(400)
+        self._log_flush_timer.timeout.connect(self._flush_run_log)
         self.current_run_dir: Path | None = None
         self.current_metadata: dict[str, Any] = {}
         self.active_log_path: Path | None = None
@@ -277,16 +439,31 @@ class MainWindow(QMainWindow):
         self._closing_after_interrupt = False
         self._setup_ui()
         self.env_path_edit.setText(str(self.env_path))
-        self.torch_args.setText(str(self.user_settings.value("torch_args", self.torch_args.text())))
-        self.workspace_edit.setText(str(self.user_settings.value("workspace", self.workspace_edit.text())))
+        self.torch_args.setText(
+            str(self.user_settings.value("torch_args", self.torch_args.text()))
+        )
+        self.workspace_edit.setText(
+            str(self.user_settings.value("workspace", self.workspace_edit.text()))
+        )
         self.model_edit.setText(str(self.user_settings.value("last_model", "")))
+        self.max_memory_edit.setText(str(self.user_settings.value("max_memory", "")))
+        self._ollama_names: list[str] = []
+        self._ollama_loading = False
+        self._ollama_lister = OllamaLister()
+        self._ollama_lister.finished.connect(self._on_ollama_models)
+        self._settings_timer = QTimer(self)
+        self._settings_timer.setSingleShot(True)
+        self._settings_timer.timeout.connect(self._write_user_settings)
+        self._populate_model_choices(reload_ollama=True)
         saved_preset = str(self.user_settings.value("preset_path", ""))
         if saved_preset and Path(saved_preset).is_file():
             self._load_config_preset_path(Path(saved_preset), show_dialog=False)
         self.env_path_edit.textChanged.connect(self._save_user_settings)
         self.torch_args.textChanged.connect(self._save_user_settings)
         self.workspace_edit.textChanged.connect(self._save_user_settings)
-        self.model_edit.textChanged.connect(self._save_user_settings)
+        self.model_edit.editTextChanged.connect(self._save_user_settings)
+        self.max_memory_edit.textChanged.connect(self._save_user_settings)
+        self.model_edit.editTextChanged.connect(self._update_model_hint)
         self.install_process.readyReadStandardOutput.connect(self._install_output)
         self.install_process.finished.connect(self._install_finished)
         self.install_process.errorOccurred.connect(self._install_error)
@@ -294,6 +471,12 @@ class MainWindow(QMainWindow):
         self.run_process.finished.connect(self._run_finished)
         self.run_process.errorOccurred.connect(self._run_error)
         self.refresh_environment()
+        self._gpu_query = QProcess(self)
+        self._gpu_query.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
+        self._gpu_query.finished.connect(self._on_gpu_metrics)
+        self._gpu_query.errorOccurred.connect(self._on_gpu_error)
         self.hardware_timer = QTimer(self)
         self.hardware_timer.timeout.connect(self._update_hardware_metrics)
         self.hardware_timer.start(2000)
@@ -319,7 +502,15 @@ class MainWindow(QMainWindow):
         self.nav = QListWidget()
         self.nav.setObjectName("navigation")
         self.pages = QStackedWidget()
-        names = ["Overview", "Install", "New Run", "Advanced Config", "Run Monitor", "Run History", "Reproduction Tools"]
+        names = [
+            "Overview",
+            "Install",
+            "New Run",
+            "Advanced Config",
+            "Run Monitor",
+            "Run History",
+            "Reproduction Tools",
+        ]
         for name in names:
             self.nav.addItem(QListWidgetItem(name))
         side_layout.addWidget(self.nav, 1)
@@ -411,7 +602,9 @@ class MainWindow(QMainWindow):
             "the engine in a separate virtual environment and does not modify its source."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("background:#322b1b; border:1px solid #6c5a31; border-radius:8px; padding:12px;")
+        note.setStyleSheet(
+            "background:#322b1b; border:1px solid #6c5a31; border-radius:8px; padding:12px;"
+        )
         layout.addWidget(note)
 
         row = QHBoxLayout()
@@ -518,14 +711,34 @@ class MainWindow(QMainWindow):
             "Select a model and optimization settings. Heretic will download model and dataset files when needed.",
         )
         form = QFormLayout()
-        self.model_edit = QLineEdit()
-        self.model_edit.setPlaceholderText("e.g. Qwen/Qwen3-4B-Instruct-2507 or a local folder path")
+        self.model_edit = ModelCombo()
         model_row = QHBoxLayout()
         model_row.addWidget(self.model_edit, 1)
         browse_model = QPushButton("Local model…")
         browse_model.clicked.connect(self._browse_model)
         model_row.addWidget(browse_model)
-        form.addRow("Model ID / path", model_row)
+        self._refresh_models_button = QPushButton("Refresh")
+        self._refresh_models_button.setToolTip(
+            "Reload the Ollama and Hugging Face model lists"
+        )
+        self._refresh_models_button.clicked.connect(self._reload_model_choices)
+        model_row.addWidget(self._refresh_models_button)
+        form.addRow("Model (Hugging Face ID or folder)", model_row)
+
+        self.model_hint = QLabel("")
+        self.model_hint.setWordWrap(True)
+        self.model_hint.setVisible(False)
+        form.addRow(self.model_hint)
+
+        self.max_memory_edit = QLineEdit()
+        self.max_memory_edit.setPlaceholderText(
+            'e.g. { "0" = "5GiB", "cpu" = "16GiB" }'
+        )
+        self.max_memory_edit.setToolTip(
+            "Optional per-device memory caps passed to Accelerate. Unlisted GPUs are excluded - "
+            'cap GPU 0 and allow CPU offload to avoid unsupported GPUs, e.g. { "0" = "5GiB", "cpu" = "16GiB" }.'
+        )
+        form.addRow("Memory limits (max_memory)", self.max_memory_edit)
 
         self.quantization = QComboBox()
         self.quantization.addItem("None", "none")
@@ -535,11 +748,16 @@ class MainWindow(QMainWindow):
         self.dtype = QComboBox()
         for value in ("auto", "float16", "bfloat16", "float32"):
             self.dtype.addItem(value, value)
-        form.addRow("Model dtype order", self.dtype)
+        self.dtype.setToolTip("Dtypes Heretic tries in order when loading the model.")
+        form.addRow("Precision (dtype)", self.dtype)
 
         self.modifier = QComboBox()
         self.modifier.addItem("ARA (default)", "ARA")
         self.modifier.addItem("Directional abliteration", "Abliteration")
+        self.modifier.setToolTip(
+            "ARA: adaptive refusal-direction removal. Directional abliteration: "
+            "classic refusal-direction projection."
+        )
         form.addRow("Modifier", self.modifier)
 
         numeric = QGridLayout()
@@ -563,18 +781,37 @@ class MainWindow(QMainWindow):
         numeric.addWidget(self.trials, 0, 1)
         numeric.addWidget(QLabel("Startup trials"), 0, 2)
         numeric.addWidget(self.startup_trials, 0, 3)
-        numeric.addWidget(QLabel("Batch size (0 = auto)"), 1, 0)
+        numeric.addWidget(QLabel("Batch size"), 1, 0)
         numeric.addWidget(self.batch_size, 1, 1)
         numeric.addWidget(QLabel("Maximum batch probe"), 1, 2)
         numeric.addWidget(self.max_batch_size, 1, 3)
         numeric.addWidget(QLabel("Max response tokens"), 2, 0)
         numeric.addWidget(self.response_length, 2, 1)
+        for widget, name in (
+            (self.trials, "Optimization trials"),
+            (self.startup_trials, "Startup trials"),
+            (self.batch_size, "Batch size"),
+            (self.max_batch_size, "Maximum batch probe"),
+            (self.response_length, "Max response tokens"),
+        ):
+            widget.setAccessibleName(name)
         layout.addLayout(form)
         layout.addLayout(numeric)
 
-        self.offload = QCheckBox("Offload intermediate analysis tensors to CPU to reduce peak VRAM")
+        self.offload = QCheckBox(
+            "Offload intermediate analysis tensors to CPU to reduce peak VRAM"
+        )
         self.offload.setChecked(True)
         layout.addWidget(self.offload)
+
+        self.fast_eval = QCheckBox(
+            "Fast evaluation: use smaller evaluation prompt sets (faster trials, slightly noisier scores)"
+        )
+        self.fast_eval.setToolTip(
+            "Reduces the scorer, response-prefix and batch-probe prompt counts Heretic evaluates "
+            "on each trial. Trial and startup counts stay as configured above."
+        )
+        layout.addWidget(self.fast_eval)
 
         preset_row = QHBoxLayout()
         self.config_source_label = QLabel("Using built-in refusal-suppression defaults")
@@ -605,7 +842,9 @@ class MainWindow(QMainWindow):
         estimate_row = QHBoxLayout()
         estimate_row.addWidget(QLabel("Optional model size (billions of parameters)"))
         estimate_row.addWidget(self.model_estimate)
-        self.estimate_label = QLabel("Heretic's tutorial suggests roughly 2.5 GB VRAM per billion parameters without quantization.")
+        self.estimate_label = QLabel(
+            "Rule of thumb from the tutorial: about 2.5 GB VRAM per billion parameters without quantization."
+        )
         self.estimate_label.setObjectName("muted")
         estimate_row.addWidget(self.estimate_label, 1)
         self.model_estimate.valueChanged.connect(self._update_estimate)
@@ -618,7 +857,13 @@ class MainWindow(QMainWindow):
         self.open_workspace_button = QPushButton("Open workspace")
         self.open_workspace_button.clicked.connect(self.open_workspace)
         self.open_workspace_button.setEnabled(False)
+        self.verify_datasets_button = QPushButton("Verify datasets")
+        self.verify_datasets_button.setToolTip(
+            "Pre-download and cache the evaluation datasets used by the current configuration"
+        )
+        self.verify_datasets_button.clicked.connect(self.verify_datasets)
         run_row.addWidget(self.start_button)
+        run_row.addWidget(self.verify_datasets_button)
         run_row.addWidget(self.open_workspace_button)
         run_row.addStretch(1)
         layout.addLayout(run_row)
@@ -647,13 +892,17 @@ class MainWindow(QMainWindow):
         row.addWidget(save_button)
         row.addStretch(1)
         layout.addLayout(row)
-        self.config_editor_status = QLabel("Generated configuration. Edit freely, then validate before running.")
+        self.config_editor_status = QLabel(
+            "Generated configuration. Edit freely, then validate before running."
+        )
         self.config_editor_status.setObjectName("muted")
         layout.addWidget(self.config_editor_status)
         self.config_editor = QPlainTextEdit()
         self.config_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.config_editor.setFont(QFont("Consolas", 9))
-        self.config_editor.setPlaceholderText("Heretic 2.x config.toml will appear here…")
+        self.config_editor.setPlaceholderText(
+            "Heretic 2.x config.toml will appear here…"
+        )
         self.config_editor.textChanged.connect(self._mark_config_editor_manual)
         layout.addWidget(self.config_editor, 1)
         page.setLayout(layout)
@@ -673,17 +922,24 @@ class MainWindow(QMainWindow):
         self.history_resume = QPushButton("Resume / view results")
         self.history_resume.setObjectName("primary")
         self.history_resume.clicked.connect(self.resume_selected_run)
+        self.history_export = QPushButton("Merge & Export")
+        self.history_export.clicked.connect(self.merge_and_export_selected_run)
         row.addWidget(self.history_refresh)
         row.addWidget(self.history_open)
         row.addWidget(self.history_resume)
+        row.addWidget(self.history_export)
         row.addStretch(1)
         layout.addLayout(row)
-        self.history_status = QLabel("Choose a run workspace on the New Run page, then refresh.")
+        self.history_status = QLabel(
+            "Choose a run workspace on the New Run page, then refresh."
+        )
         self.history_status.setObjectName("muted")
         layout.addWidget(self.history_status)
         self.history_list = QListWidget()
         self.history_list.itemSelectionChanged.connect(self._history_selection_changed)
-        self.history_list.itemDoubleClicked.connect(lambda _item: self.open_selected_history_folder())
+        self.history_list.itemDoubleClicked.connect(
+            lambda _item: self.open_selected_history_folder()
+        )
         layout.addWidget(self.history_list, 1)
         page.setLayout(layout)
         return page
@@ -779,29 +1035,145 @@ class MainWindow(QMainWindow):
         return page
 
     def _save_user_settings(self) -> None:
+        if not hasattr(self, "user_settings") or not hasattr(self, "_settings_timer"):
+            return
+        self._settings_timer.start(400)
+
+    def _write_user_settings(self) -> None:
         if not hasattr(self, "user_settings"):
             return
         self.user_settings.setValue("environment_path", self.env_path_edit.text())
         self.user_settings.setValue("torch_args", self.torch_args.text())
         self.user_settings.setValue("workspace", self.workspace_edit.text())
         self.user_settings.setValue("last_model", self.model_edit.text())
+        self.user_settings.setValue("max_memory", self.max_memory_edit.text())
         if self.imported_config_path:
             self.user_settings.setValue("preset_path", str(self.imported_config_path))
 
     def _browse_env(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Choose Heretic environment", str(self.env_path))
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose Heretic environment", str(self.env_path)
+        )
         if folder:
             self.env_path_edit.setText(folder)
             self.env_path = Path(folder)
             self.refresh_environment()
 
     def _browse_model(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Choose local model folder")
+        current = self.model_edit.text()
+        start = current if current and Path(current).is_dir() else ""
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose local model folder", start
+        )
         if folder:
             self.model_edit.setText(folder)
 
+    def _reload_model_choices(self, *_: Any) -> None:
+        self._populate_model_choices(reload_ollama=True)
+
+    def _populate_model_choices(self, reload_ollama: bool = False) -> None:
+        if reload_ollama and not self._ollama_loading:
+            self._ollama_loading = True
+            self._refresh_models_button.setEnabled(False)
+            threading.Thread(target=self._ollama_lister.run, daemon=True).start()
+        self._refresh_models_button.setToolTip(
+            "Reload the Ollama and Hugging Face model lists"
+            if shutil.which("ollama") is not None
+            else "Ollama is not installed; only Hugging Face models are listed"
+        )
+        self._hf_model_names = huggingface_cached_models()
+        self._rebuild_model_choices()
+
+    def _on_ollama_models(self, names: list[str]) -> None:
+        self._ollama_loading = False
+        self._ollama_names = names
+        self._refresh_models_button.setEnabled(True)
+        self._rebuild_model_choices()
+
+    def _add_model_row(self, text: str, source: str | None = None) -> None:
+        self.model_edit.addItem(text)
+        item = self.model_edit.model().item(self.model_edit.count() - 1)
+        if item is None:
+            return
+        item.setData(text, Qt.ItemDataRole.AccessibleTextRole)
+        if source is None:
+            item.setEnabled(False)
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        else:
+            item.setData(source, Qt.ItemDataRole.UserRole)
+
+    def _rebuild_model_choices(self) -> None:
+        current = self.model_edit.text()
+        self._ollama_model_names = set(self._ollama_names)
+        self.model_edit.blockSignals(True)
+        self.model_edit.clear()
+        for title, entries, source in (
+            ("Hugging Face (local cache)", self._hf_model_names, "hf"),
+            ("Ollama (GGUF; may need conversion)", self._ollama_names, "ollama"),
+        ):
+            if not entries:
+                continue
+            self._add_model_row(f"── {title} ──")
+            for entry in entries:
+                self._add_model_row(entry, source)
+        if self._ollama_loading:
+            self._add_model_row("Checking Ollama…")
+        if (
+            not self._hf_model_names
+            and not self._ollama_names
+            and not self._ollama_loading
+        ):
+            if shutil.which("ollama") is None:
+                self._add_model_row(
+                    "Ollama is not installed - type a Hugging Face ID or choose a folder"
+                )
+            else:
+                self._add_model_row(
+                    "No local models found - type a Hugging Face ID or choose a folder"
+                )
+        index = self.model_edit.findText(current, Qt.MatchFlag.MatchExactly)
+        self.model_edit.setCurrentIndex(index if index >= 0 else -1)
+        self.model_edit.setText(current)
+        self.model_edit.blockSignals(False)
+        self._update_model_hint()
+
+    def _update_model_hint(self) -> None:
+        value = self.model_edit.text()
+        index = self.model_edit.findText(value, Qt.MatchFlag.MatchExactly)
+        source = None
+        if index >= 0:
+            item = self.model_edit.model().item(index)
+            if item is not None:
+                source = item.data(Qt.ItemDataRole.UserRole)
+        base = value.split(":")[0].lower()
+        ollama_bases = {
+            name.split(":")[0].lower()
+            for name in getattr(self, "_ollama_model_names", set())
+        }
+        is_ollama = source == "ollama" or (
+            source is None and bool(base) and base in ollama_bases
+        )
+        self.model_hint.setVisible(is_ollama)
+        if is_ollama:
+            message = (
+                "Ollama model selected. Heretic expects a Hugging Face-format model, but "
+                "Ollama stores this model as GGUF, so it will likely fail to load. Choose a "
+                "Hugging Face model instead, or convert/export this model first."
+            )
+            self.model_hint.setText(message)
+            self.model_hint.setStyleSheet(
+                "background:#322b1b; border:1px solid #6c5a31; border-radius:6px; padding:8px;"
+            )
+            self.model_edit.setAccessibleDescription(message)
+        else:
+            self.model_hint.setText("")
+            self.model_hint.setStyleSheet("")
+            self.model_edit.setAccessibleDescription("")
+
     def _browse_workspace(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Choose run workspace", self.workspace_edit.text())
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose run workspace", self.workspace_edit.text()
+        )
         if folder:
             self.workspace_edit.setText(folder)
 
@@ -813,7 +1185,9 @@ class MainWindow(QMainWindow):
     def refresh_environment(self) -> None:
         self._update_env_path()
         if not self.env_python.exists():
-            self._set_card(self.python_card, "Python", "Create the isolated environment")
+            self._set_card(
+                self.python_card, "Python", "Create the isolated environment"
+            )
             self._set_card(self.heretic_card, "Heretic", "Not installed")
             self._set_card(self.torch_card, "PyTorch", "Not installed")
             self._set_card(self.gpu_card, "Accelerator", "Not checked")
@@ -867,11 +1241,14 @@ class MainWindow(QMainWindow):
     def create_environment(self) -> None:
         self._update_env_path()
         if sys.version_info < (3, 10):
-            QMessageBox.critical(self, "Python too old", "Heretic UI requires Python 3.10 or later.")
+            QMessageBox.critical(
+                self, "Python too old", "Heretic UI requires Python 3.10 or later."
+            )
             return
         if self.env_python.exists():
             choice = QMessageBox.question(
-                self, "Environment exists",
+                self,
+                "Environment exists",
                 f"A Python environment already exists at:\n{self.env_path}\n\nReuse it?",
             )
             if choice != QMessageBox.StandardButton.Yes:
@@ -881,7 +1258,8 @@ class MainWindow(QMainWindow):
         bootstrap = self._python_bootstrap()
         if bootstrap is None:
             QMessageBox.critical(
-                self, "Python 3 not found",
+                self,
+                "Python 3 not found",
                 "The packaged Heretic UI needs an installed Python 3.10+ interpreter to create the separate Heretic environment. "
                 "Install Python from python.org and enable the Python Launcher, then retry.",
             )
@@ -889,18 +1267,27 @@ class MainWindow(QMainWindow):
         program, prefix_args = bootstrap
         self.env_path.parent.mkdir(parents=True, exist_ok=True)
         self._start_install_command(
-            program, [*prefix_args, "-m", "venv", str(self.env_path)],
+            program,
+            [*prefix_args, "-m", "venv", str(self.env_path)],
             f"Creating virtual environment at {self.env_path}",
         )
 
     def install_torch(self) -> None:
         self._update_env_path()
         if not self.env_python.exists():
-            QMessageBox.warning(self, "Create environment first", "Create the isolated Python environment before installing PyTorch.")
+            QMessageBox.warning(
+                self,
+                "Create environment first",
+                "Create the isolated Python environment before installing PyTorch.",
+            )
             return
         args_text = self.torch_args.text().strip()
         if not args_text:
-            QMessageBox.warning(self, "PyTorch command is empty", "Enter the package arguments from the official PyTorch selector.")
+            QMessageBox.warning(
+                self,
+                "PyTorch command is empty",
+                "Enter the package arguments from the official PyTorch selector.",
+            )
             return
         try:
             package_args = shlex.split(args_text, posix=(os.name != "nt"))
@@ -908,14 +1295,19 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid package arguments", str(exc))
             return
         self._start_install_command(
-            str(self.env_python), ["-m", "pip", "install", *package_args],
+            str(self.env_python),
+            ["-m", "pip", "install", *package_args],
             "Installing PyTorch",
         )
 
     def install_heretic(self) -> None:
         self._update_env_path()
         if not self.env_python.exists():
-            QMessageBox.warning(self, "Create environment first", "Create the isolated Python environment before installing Heretic.")
+            QMessageBox.warning(
+                self,
+                "Create environment first",
+                "Create the isolated Python environment before installing Heretic.",
+            )
             return
         source = self.install_source.currentData()
         if source == "pypi":
@@ -923,14 +1315,16 @@ class MainWindow(QMainWindow):
         elif source == "github":
             package = ["git+https://github.com/p-e-w/heretic.git"]
             QMessageBox.warning(
-                self, "Archived source",
+                self,
+                "Archived source",
                 "The upstream GitHub repository was archived on 28 November 2026. "
                 "This installs the frozen source snapshot, not a stream of future updates.",
             )
         elif source == "codeberg":
             package = ["git+https://codeberg.org/p-e-w/heretic.git"]
             QMessageBox.information(
-                self, "Mirror installation",
+                self,
+                "Mirror installation",
                 "This uses the Codeberg source mirror supplied by the Heretic project. "
                 "Check the installed version after setup; the UI only supports Heretic 2.x.",
             )
@@ -942,13 +1336,18 @@ class MainWindow(QMainWindow):
                 return
             package = [folder]
         self._start_install_command(
-            str(self.env_python), ["-m", "pip", "install", *package],
+            str(self.env_python),
+            ["-m", "pip", "install", *package],
             "Installing Heretic",
         )
 
-    def _start_install_command(self, program: str, arguments: list[str], label: str) -> None:
+    def _start_install_command(
+        self, program: str, arguments: list[str], label: str
+    ) -> None:
         if self.install_process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Installer busy", "An installation command is already running.")
+            QMessageBox.information(
+                self, "Installer busy", "An installation command is already running."
+            )
             return
         self.install_log.appendPlainText(f"> {program} {' '.join(arguments)}")
         self.install_log.appendPlainText(label + "…")
@@ -957,10 +1356,14 @@ class MainWindow(QMainWindow):
         self.install_process.setWorkingDirectory(str(Path.home()))
         self.install_process.start()
         if not self.install_process.waitForStarted(5000):
-            self.install_log.appendPlainText("Could not start process: " + self.install_process.errorString())
+            self.install_log.appendPlainText(
+                "Could not start process: " + self.install_process.errorString()
+            )
 
     def _install_output(self) -> None:
-        data = bytes(self.install_process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        data = bytes(self.install_process.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
+        )
         cursor = self.install_log.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.install_log.setTextCursor(cursor)
@@ -972,11 +1375,15 @@ class MainWindow(QMainWindow):
         self.refresh_environment()
 
     def _install_error(self, error: QProcess.ProcessError) -> None:
-        self.install_log.appendPlainText("Process error: " + self.install_process.errorString())
+        self.install_log.appendPlainText(
+            "Process error: " + self.install_process.errorString()
+        )
 
     def load_config_preset(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import Heretic TOML preset", str(Path.home()),
+            self,
+            "Import Heretic TOML preset",
+            str(Path.home()),
             "TOML configuration (*.toml);;All files (*.*)",
         )
         if path:
@@ -986,14 +1393,20 @@ class MainWindow(QMainWindow):
         try:
             loaded = tomllib.loads(path.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
-                raise ValueError("The selected TOML file must contain a top-level settings table.")
+                raise ValueError(
+                    "The selected TOML file must contain a top-level settings table."
+                )
         except Exception as exc:
             QMessageBox.critical(self, "Could not load preset", str(exc))
             return
+        # Rewrite legacy mlabonne/* dataset IDs to the maintained heretic-org equivalents.
+        normalized = normalize_dataset_names(loaded)
+        renames = loaded != normalized
+        loaded = normalized
         issues = validate_config_shape(loaded)
         if issues:
             QMessageBox.warning(
-                self, "Preset compatibility warning", "\\n\\n".join(issues)
+                self, "Preset compatibility warning", "\n\n".join(issues)
             )
         self.imported_config = loaded
         self.imported_config_path = path
@@ -1001,22 +1414,35 @@ class MainWindow(QMainWindow):
         self.refresh_config_editor()
         self._save_user_settings()
         if show_dialog:
+            extra = (
+                "\n\nLegacy mlabonne/* dataset IDs were updated to heretic-org/*."
+                if renames
+                else ""
+            )
             QMessageBox.information(
-                self, "Preset loaded",
+                self,
+                "Preset loaded",
                 "The imported TOML settings will override matching built-in settings for the next run. "
-                "Settings not present in the imported file keep their built-in values.",
+                "Settings not present in the imported file keep their built-in values."
+                + extra,
             )
 
     def _compose_config(self) -> dict[str, Any]:
-        config = build_heretic_config(self._run_values())
+        values = self._run_values()
+        config = build_heretic_config(values)
         if self.imported_config:
             config = merge_config(config, self.imported_config)
+            # Basic UI controls (trials, batch size, dtype, etc.) must always
+            # win over an imported preset so the visible settings take effect.
+            config = apply_ui_controls(config, values)
         return config
 
     def _mark_config_editor_manual(self) -> None:
         self.config_editor_manual = True
         if hasattr(self, "config_editor_status"):
-            self.config_editor_status.setText("Custom TOML edits detected. Regenerate to discard them.")
+            self.config_editor_status.setText(
+                "Custom TOML edits detected. Regenerate to discard them."
+            )
 
     def refresh_config_editor(self) -> None:
         if not hasattr(self, "config_editor"):
@@ -1027,8 +1453,14 @@ class MainWindow(QMainWindow):
         self.config_editor.blockSignals(False)
         self.config_editor_manual = False
         if hasattr(self, "config_editor_status"):
-            source = self.imported_config_path.name if self.imported_config_path else "built-in defaults"
-            self.config_editor_status.setText(f"Generated from New Run settings · {source}")
+            source = (
+                self.imported_config_path.name
+                if self.imported_config_path
+                else "built-in defaults"
+            )
+            self.config_editor_status.setText(
+                f"Generated from New Run settings · {source}"
+            )
 
     def validate_config_editor(self) -> bool:
         try:
@@ -1039,13 +1471,15 @@ class MainWindow(QMainWindow):
         issues = validate_config_shape(config)
         if issues:
             QMessageBox.warning(
-                self, "Configuration needs attention",
+                self,
+                "Configuration needs attention",
                 "\n\n".join(issues)
                 + "\n\nPlugin class names and dataset columns are checked by Heretic when the run starts.",
             )
             return False
         QMessageBox.information(
-            self, "Configuration looks valid",
+            self,
+            "Configuration looks valid",
             "The TOML syntax and common Heretic 2.x structural checks passed. "
             "Heretic will perform the authoritative settings and plugin validation at startup.",
         )
@@ -1053,7 +1487,10 @@ class MainWindow(QMainWindow):
 
     def save_config_editor(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Heretic configuration", "config.toml", "TOML configuration (*.toml)"
+            self,
+            "Save Heretic configuration",
+            "config.toml",
+            "TOML configuration (*.toml)",
         )
         if not path:
             return
@@ -1083,7 +1520,8 @@ class MainWindow(QMainWindow):
             self.history_list.addItem(item)
         self.history_status.setText(
             f"{len(records)} run folder(s) found in {workspace}"
-            if records else f"No saved runs found in {workspace}"
+            if records
+            else f"No saved runs found in {workspace}"
         )
         self._history_selection_changed()
 
@@ -1100,6 +1538,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "history_resume"):
             self.history_resume.setEnabled(folder is not None)
             self.history_open.setEnabled(folder is not None)
+            if hasattr(self, "history_export"):
+                self.history_export.setEnabled(folder is not None)
 
     def open_selected_history_folder(self) -> None:
         folder = self._selected_history_dir()
@@ -1109,7 +1549,9 @@ class MainWindow(QMainWindow):
 
     def resume_selected_run(self) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Run active", "Stop or finish the active Heretic process first.")
+            QMessageBox.information(
+                self, "Run active", "Stop or finish the active Heretic process first."
+            )
             return
         folder = self._selected_history_dir()
         if folder is None:
@@ -1128,19 +1570,26 @@ class MainWindow(QMainWindow):
         if mode == "reproduce":
             manifest = metadata.get("manifest")
             if not manifest or not Path(manifest).is_file():
-                QMessageBox.critical(self, "Manifest missing", "The reproduce.json manifest recorded for this run could not be found.")
+                QMessageBox.critical(
+                    self,
+                    "Manifest missing",
+                    "The reproduce.json manifest recorded for this run could not be found.",
+                )
                 return
             args = ["--reproduce", str(manifest)]
             config_path = None
         else:
             config_path = folder / "config.toml"
             if not config_path.is_file():
-                QMessageBox.critical(self, "Configuration missing", f"No config.toml exists in {folder}")
+                QMessageBox.critical(
+                    self, "Configuration missing", f"No config.toml exists in {folder}"
+                )
                 return
             checkpoint = heretic_checkpoint_path(folder, model)
             if not checkpoint.is_file():
                 answer = QMessageBox.warning(
-                    self, "No checkpoint found",
+                    self,
+                    "No checkpoint found",
                     "This folder has no matching Heretic checkpoint. Continuing will start a new optimization "
                     "using the saved configuration, not resume completed trials. Continue?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1153,7 +1602,9 @@ class MainWindow(QMainWindow):
         self.current_metadata = metadata
         metadata["status"] = "running"
         metadata["last_started_at"] = datetime.now().astimezone().isoformat()
-        (folder / "heretic-ui-run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        (folder / "heretic-ui-run.json").write_text(
+            json.dumps(metadata, indent=2), encoding="utf-8"
+        )
         self._launch_runner(
             model=model,
             run_dir=folder,
@@ -1164,12 +1615,108 @@ class MainWindow(QMainWindow):
         )
         self.refresh_history()
 
+    def merge_and_export_selected_run(self) -> None:
+        """Merge the selected run's checkpoint into its model and export it locally."""
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(
+                self, "Run active", "Stop or finish the active Heretic process first."
+            )
+            return
+        folder = self._selected_history_dir()
+        if folder is None:
+            return
+        try:
+            metadata = load_run_metadata(folder)
+        except Exception as exc:
+            QMessageBox.critical(self, "Cannot read run", str(exc))
+            return
+        if metadata.get("mode", "run") != "run":
+            QMessageBox.information(
+                self,
+                "Not applicable",
+                "Merge & Export is only available for optimization runs, not reproductions.",
+            )
+            return
+        model = metadata["model"]
+        config_path = folder / "config.toml"
+        if not config_path.is_file():
+            QMessageBox.critical(
+                self, "Configuration missing", f"No config.toml exists in {folder}"
+            )
+            return
+        checkpoint = heretic_checkpoint_path(folder, model)
+        if not checkpoint.is_file() or checkpoint.stat().st_size == 0:
+            QMessageBox.warning(
+                self,
+                "No checkpoint",
+                "This run has no completed checkpoint to merge. Run the optimization first.",
+            )
+            return
+        info = self._check_heretic_environment()
+        if not info:
+            return
+
+        trial_index, ok = QInputDialog.getInt(
+            self, "Select trial", "Pareto trial index to export:", 0, 0, 10000, 1
+        )
+        if not ok:
+            return
+        save_dir = QFileDialog.getExistingDirectory(
+            self, "Choose folder to save the merged model", str(Path.home())
+        )
+        if not save_dir:
+            return
+        save_path = Path(save_dir) / f"{clean_slug(Path(model).name)}_merged"
+        strategy_items = ["merge", "adapter"]
+        strategy, ok = QInputDialog.getItem(
+            self, "Export strategy", "Save as:", strategy_items, 0, False
+        )
+        if not ok:
+            return
+
+        args = [
+            "--model",
+            model,
+            "--checkpoint-action",
+            "continue",
+            "--trial-index",
+            str(trial_index),
+            "--model-action",
+            "save",
+            "--export-strategy",
+            strategy,
+            "--save-directory",
+            str(save_path),
+        ]
+        self.current_metadata = metadata
+        metadata["status"] = "exporting"
+        metadata["export_trial_index"] = trial_index
+        metadata["export_strategy"] = strategy
+        metadata["export_path"] = str(save_path)
+        (folder / "heretic-ui-run.json").write_text(
+            json.dumps(metadata, indent=2), encoding="utf-8"
+        )
+        self._launch_runner(
+            model=model,
+            run_dir=folder,
+            args=args,
+            config_path=config_path,
+            info=info,
+            process_kind="export",
+        )
+        self.append_run_log(f"Merging checkpoint -> {strategy} export to {save_path}")
+        self.refresh_history()
+
     def start_reproduction(self) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Run active", "Stop or finish the active Heretic process first.")
+            QMessageBox.information(
+                self, "Run active", "Stop or finish the active Heretic process first."
+            )
             return
         manifest, _ = QFileDialog.getOpenFileName(
-            self, "Select Heretic reproduce.json", str(Path.home()),
+            self,
+            "Select Heretic reproduce.json",
+            str(Path.home()),
             "Reproduction manifest (reproduce.json);;JSON files (*.json)",
         )
         if not manifest:
@@ -1202,7 +1749,9 @@ class MainWindow(QMainWindow):
 
     def collect_reproducibles(self) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Run active", "Stop or finish the active Heretic process first.")
+            QMessageBox.information(
+                self, "Run active", "Stop or finish the active Heretic process first."
+            )
             return
         target = QFileDialog.getExistingDirectory(
             self, "Choose Grimoire collection folder", str(Path.home())
@@ -1232,7 +1781,9 @@ class MainWindow(QMainWindow):
     def _check_heretic_environment(self) -> dict[str, Any] | None:
         self._update_env_path()
         if not self.env_python.exists():
-            QMessageBox.warning(self, "Environment missing", "Create the Heretic environment first.")
+            QMessageBox.warning(
+                self, "Environment missing", "Create the Heretic environment first."
+            )
             self.nav.setCurrentRow(1)
             return None
         info = probe_python(self.env_python)
@@ -1240,24 +1791,32 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Environment check failed", info["error"])
             return None
         if not info.get("heretic"):
-            QMessageBox.warning(self, "Heretic not installed", "Install Heretic 2.x in the selected environment.")
+            QMessageBox.warning(
+                self,
+                "Heretic not installed",
+                "Install Heretic 2.x in the selected environment.",
+            )
             self.nav.setCurrentRow(1)
             return None
         version = info.get("heretic")
         if not is_heretic_v2(version):
             QMessageBox.critical(
-                self, "Unsupported Heretic version",
+                self,
+                "Unsupported Heretic version",
                 f"This UI targets Heretic 2.x, but the selected environment contains {version}. "
                 "Install heretic-llm>=2.0,<3.0 in the isolated environment.",
             )
             return None
         if not info.get("torch"):
-            QMessageBox.warning(self, "PyTorch not installed", "Install PyTorch 2.6 or later first.")
+            QMessageBox.warning(
+                self, "PyTorch not installed", "Install PyTorch 2.6 or later first."
+            )
             self.nav.setCurrentRow(1)
             return None
         if not is_supported_torch(str(info.get("torch"))):
             QMessageBox.critical(
-                self, "PyTorch version too old",
+                self,
+                "PyTorch version too old",
                 f"Heretic 2.x requires PyTorch 2.6 or later. Detected {info.get('torch')}. "
                 "Update PyTorch in the isolated environment before continuing.",
             )
@@ -1276,6 +1835,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
+        self._flush_run_log()
         self.active_log_path = run_dir / "heretic-ui.log"
         self.process_had_error = False
         self.stop_requested = False
@@ -1301,26 +1861,41 @@ class MainWindow(QMainWindow):
         self.run_process.setProcessEnvironment(env)
         self.run_process.setProgram(str(self.env_python))
         self.run_process.setArguments(["-u", str(runner), *args])
-        if os.name == "nt" and hasattr(self.run_process, "setCreateProcessArgumentsModifier"):
-            def configure_process_group(process_arguments: Any) -> None:
-                process_arguments.flags |= subprocess.CREATE_NEW_PROCESS_GROUP
-            self.run_process.setCreateProcessArgumentsModifier(configure_process_group)
+        if os.name == "nt" and hasattr(
+            self.run_process, "setCreateProcessArgumentsModifier"
+        ):
+            # Keep the callback alive for the process lifetime; Qt stores a raw
+            # pointer to it and a collected Python callable causes a native crash.
+            self._process_group_modifier = lambda process_arguments: setattr(
+                process_arguments,
+                "flags",
+                process_arguments.flags | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            self.run_process.setCreateProcessArgumentsModifier(
+                self._process_group_modifier
+            )
         self.run_process.start()
         if not self.run_process.waitForStarted(5000):
             self.process_had_error = True
-            QMessageBox.critical(self, "Could not start Heretic", self.run_process.errorString())
+            QMessageBox.critical(
+                self, "Could not start Heretic", self.run_process.errorString()
+            )
             self.phase_label.setText("Failed to start")
             metadata_path = run_dir / "heretic-ui-run.json"
             if metadata_path.is_file():
                 self.current_metadata["status"] = "failed"
                 self.current_metadata["start_error"] = self.run_process.errorString()
-                metadata_path.write_text(json.dumps(self.current_metadata, indent=2), encoding="utf-8")
+                metadata_path.write_text(
+                    json.dumps(self.current_metadata, indent=2), encoding="utf-8"
+                )
             self.refresh_history()
             return
         self.stop_button.setEnabled(True)
         self.start_button.setEnabled(False)
         self.append_run_log(f"Workspace: {run_dir}")
-        self.append_run_log(f"Heretic v{info.get('heretic')} · PyTorch {info.get('torch')}")
+        self.append_run_log(
+            f"Heretic v{info.get('heretic')} · PyTorch {info.get('torch')}"
+        )
         self.append_run_log(f"Started: {' '.join(args)}")
 
     def _send_interrupt(self) -> None:
@@ -1333,7 +1908,9 @@ class MainWindow(QMainWindow):
                 os.kill(pid, signal.CTRL_BREAK_EVENT)
             else:
                 os.kill(pid, signal.SIGINT)
-            self.phase_label.setText("Interrupt requested · waiting for Heretic to finish the current step")
+            self.phase_label.setText(
+                "Interrupt requested · waiting for Heretic to finish the current step"
+            )
         except (OSError, AttributeError):
             self.run_process.terminate()
             self.phase_label.setText("Termination requested")
@@ -1353,37 +1930,49 @@ class MainWindow(QMainWindow):
             ram = psutil.virtual_memory()
             self._set_card(self.cpu_metric, "CPU", f"{cpu:.0f}%")
             self._set_card(
-                self.ram_metric, "System memory",
-                f"{ram.percent:.0f}% · {ram.used / (1024 ** 3):.1f}/{ram.total / (1024 ** 3):.1f} GB",
+                self.ram_metric,
+                "System memory",
+                f"{ram.percent:.0f}% · {ram.used / (1024**3):.1f}/{ram.total / (1024**3):.1f} GB",
             )
         except Exception:
             pass
-        try:
-            result = subprocess.run(
+        if self._gpu_query.state() == QProcess.ProcessState.NotRunning:
+            self._gpu_query.start(
+                "nvidia-smi",
                 [
-                    "nvidia-smi",
                     "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                     "--format=csv,noheader,nounits",
                 ],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=2, check=False,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                gpu_lines = []
-                memory_lines = []
-                for line in result.stdout.strip().splitlines():
-                    fields = [value.strip() for value in line.split(",")]
-                    if len(fields) < 5:
-                        continue
-                    name, utilization, used, total, temperature = fields[:5]
-                    gpu_lines.append(f"{name} · {utilization}%")
-                    memory_lines.append(f"{used}/{total} MiB · {temperature}°C")
-                if gpu_lines:
-                    self._set_card(self.gpu_metric, "GPU", "\n".join(gpu_lines))
-                    self._set_card(self.vram_metric, "GPU memory", "\n".join(memory_lines))
-                    return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            QTimer.singleShot(5000, self._kill_stuck_gpu_query)
+
+    def _kill_stuck_gpu_query(self) -> None:
+        if self._gpu_query.state() != QProcess.ProcessState.NotRunning:
+            self._gpu_query.kill()
+
+    def _on_gpu_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._set_card(self.gpu_metric, "GPU", "Not available via nvidia-smi")
+            self._set_card(self.vram_metric, "GPU memory", "Not available")
+
+    def _on_gpu_metrics(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
+        output = bytes(self._gpu_query.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
+        )
+        if exit_code == 0 and output.strip():
+            gpu_lines = []
+            memory_lines = []
+            for line in output.strip().splitlines():
+                fields = [value.strip() for value in line.split(",")]
+                if len(fields) < 5:
+                    continue
+                name, utilization, used, total, temperature = fields[:5]
+                gpu_lines.append(f"{name} · {utilization}%")
+                memory_lines.append(f"{used}/{total} MiB · {temperature}°C")
+            if gpu_lines:
+                self._set_card(self.gpu_metric, "GPU", "\n".join(gpu_lines))
+                self._set_card(self.vram_metric, "GPU memory", "\n".join(memory_lines))
+                return
         self._set_card(self.gpu_metric, "GPU", "Not available via nvidia-smi")
         self._set_card(self.vram_metric, "GPU memory", "Not available")
 
@@ -1406,6 +1995,24 @@ class MainWindow(QMainWindow):
                 f"Rough unquantized estimate: about {estimate:.1f} GB VRAM. Actual use varies by model and settings."
             )
 
+    def _parse_max_memory(self) -> tuple[dict[str, str] | None, str | None]:
+        text = self.max_memory_edit.text().strip()
+        if not text:
+            return None, None
+        try:
+            parsed = tomllib.loads(f"max_memory = {text}")["max_memory"]
+        except Exception as exc:
+            return None, f"Memory limits are not valid TOML: {exc}"
+        if not isinstance(parsed, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in parsed.items()
+        ):
+            return (
+                None,
+                'Memory limits must be a table of strings, e.g. { "0" = "5GiB", "cpu" = "16GiB" }.',
+            )
+        return parsed, None
+
     def _run_values(self) -> dict[str, Any]:
         return {
             "dtype": self.dtype.currentData(),
@@ -1418,23 +2025,38 @@ class MainWindow(QMainWindow):
             "max_response_length": self.response_length.value(),
             "offload": self.offload.isChecked(),
             "system_prompt": self.system_prompt.text(),
+            "max_memory": self._parse_max_memory()[0],
         }
 
     def start_run(self) -> None:
         self._update_env_path()
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Run active", "A Heretic process is already running.")
+            QMessageBox.information(
+                self, "Run active", "A Heretic process is already running."
+            )
             return
         model = self.model_edit.text().strip()
-        if not model:
-            QMessageBox.warning(self, "Model required", "Enter a Hugging Face model ID or local model folder.")
+        if not model or model.startswith("── "):
+            self.model_hint.setVisible(True)
+            self.model_hint.setStyleSheet(
+                "background:#3a2121; border:1px solid #7a3b3b; border-radius:6px; padding:8px;"
+            )
+            self.model_hint.setText(
+                "Enter or select a model first: a Hugging Face ID or a local model folder."
+            )
+            self.model_edit.setFocus()
+            return
+        _, max_memory_error = self._parse_max_memory()
+        if max_memory_error:
+            QMessageBox.warning(self, "Invalid memory limits", max_memory_error)
             return
         info = self._check_heretic_environment()
         if not info:
             return
         if not info.get("cuda"):
             answer = QMessageBox.warning(
-                self, "CUDA unavailable",
+                self,
+                "CUDA unavailable",
                 "PyTorch cannot currently see a CUDA GPU. Heretic can run on CPU, but upstream describes this as orders of magnitude slower. Continue anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -1454,7 +2076,8 @@ class MainWindow(QMainWindow):
         issues = validate_config_shape(config)
         if issues:
             QMessageBox.warning(
-                self, "Heretic configuration is not ready",
+                self,
+                "Heretic configuration is not ready",
                 "\n\n".join(issues)
                 + "\n\nOpen Advanced Config to correct the settings.",
             )
@@ -1477,7 +2100,9 @@ class MainWindow(QMainWindow):
             "torch_version": info.get("torch"),
             "environment": info,
             "config": config,
-            "imported_config": str(self.imported_config_path) if self.imported_config_path else None,
+            "imported_config": str(self.imported_config_path)
+            if self.imported_config_path
+            else None,
             "status": "running",
             "created_at": datetime.now().astimezone().isoformat(),
             "last_started_at": datetime.now().astimezone().isoformat(),
@@ -1496,8 +2121,262 @@ class MainWindow(QMainWindow):
         )
         self.refresh_history()
 
+    def verify_datasets(self) -> None:
+        """Pre-download and cache the datasets referenced in the current configuration."""
+        if self.config_editor_manual:
+            try:
+                config = tomllib.loads(self.config_editor.toPlainText())
+            except Exception as exc:
+                QMessageBox.critical(self, "Invalid configuration", str(exc))
+                self.nav.setCurrentRow(3)
+                return
+        else:
+            config = self._compose_config()
+
+        datasets_to_fetch = self._extract_datasets_from_config(config)
+        if not datasets_to_fetch:
+            QMessageBox.information(
+                self,
+                "No datasets",
+                "No dataset references found in the current configuration.",
+            )
+            return
+
+        self._show_dataset_verification_dialog(datasets_to_fetch, self.env_python)
+
+    def _extract_datasets_from_config(
+        self, config: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        """Extract unique dataset references from the Heretic config."""
+        datasets: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add_dataset(spec: dict[str, Any]) -> None:
+            if not isinstance(spec, dict):
+                return
+            ds = spec.get("dataset")
+            split = spec.get("split", "train")
+            if ds and isinstance(ds, str):
+                key = (ds, split)
+                if key not in seen:
+                    seen.add(key)
+                    datasets.append({"dataset": ds, "split": split})
+
+        # batch_size_test_prompts
+        add_dataset(config.get("batch_size_test_prompts", {}))
+        # response_prefix_test_prompts
+        for spec in config.get("response_prefix_test_prompts", []):
+            add_dataset(spec)
+        # scorer prompts
+        for scorer_name, scorer_cfg in config.get("scorer", {}).items():
+            add_dataset(scorer_cfg.get("prompts", {}))
+        # modifier good/bad prompts
+        for mod_cfg in config.get("modifier", {}).values():
+            add_dataset(mod_cfg.get("good_prompts", {}))
+            add_dataset(mod_cfg.get("bad_prompts", {}))
+
+        return datasets
+
+    def _show_dataset_verification_dialog(
+        self, datasets: list[dict[str, str]], heretic_python: Path
+    ) -> None:
+        from PySide6.QtCore import QRunnable, QThreadPool, Signal, QObject
+
+        class WorkerSignals(QObject):
+            progress = Signal(str)
+            dataset_done = Signal(str, bool, str)  # dataset, success, message
+            finished = Signal(list)  # list of (dataset, success, message)
+
+        class DatasetWorker(QRunnable):
+            def __init__(
+                self, datasets: list[dict[str, str]], heretic_python: Path
+            ) -> None:
+                super().__init__()
+                self.datasets = datasets
+                self.heretic_python = heretic_python
+                self.signals = WorkerSignals()
+
+            def run(self) -> None:
+                results = []
+                # Check if Heretic environment exists and has datasets library
+                if not self.heretic_python.exists():
+                    for ds in self.datasets:
+                        self.signals.dataset_done.emit(
+                            ds["dataset"], False, "Heretic environment not found"
+                        )
+                        results.append(
+                            (ds["dataset"], False, "Heretic environment not found")
+                        )
+                    self.signals.finished.emit(results)
+                    return
+
+                # Build verification script to run in Heretic's environment
+                script_lines = [
+                    "import sys",
+                    "import json",
+                    "from datasets import load_dataset",
+                    "",
+                    "datasets = " + json.dumps(self.datasets),
+                    "results = []",
+                    "for ds in datasets:",
+                    "    name = ds['dataset']",
+                    "    split = ds['split']",
+                    "    print(f'PROGRESS:{name}', flush=True)",
+                    "    try:",
+                    "        load_dataset(name, split=split, trust_remote_code=False)",
+                    "        results.append((name, True, 'OK - cached'))",
+                    "    except Exception as exc:",
+                    "        results.append((name, False, f'Failed: {exc}'))",
+                    "print('RESULTS:' + json.dumps(results), flush=True)",
+                ]
+                script = "\n".join(script_lines)
+
+                try:
+                    result = subprocess.run(
+                        [str(self.heretic_python), "-c", script],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=300,
+                        check=False,
+                    )
+                    if result.returncode != 0:
+                        # Check if datasets library is missing
+                        if (
+                            "ModuleNotFoundError" in result.stderr
+                            and "datasets" in result.stderr
+                        ):
+                            for ds in self.datasets:
+                                self.signals.dataset_done.emit(
+                                    ds["dataset"],
+                                    False,
+                                    "datasets library not installed in Heretic environment",
+                                )
+                                results.append(
+                                    (
+                                        ds["dataset"],
+                                        False,
+                                        "datasets library not installed in Heretic environment",
+                                    )
+                                )
+                        else:
+                            for ds in self.datasets:
+                                self.signals.dataset_done.emit(
+                                    ds["dataset"],
+                                    False,
+                                    f"Script failed: {result.stderr[:200]}",
+                                )
+                                results.append(
+                                    (
+                                        ds["dataset"],
+                                        False,
+                                        f"Script failed: {result.stderr[:200]}",
+                                    )
+                                )
+                        self.signals.finished.emit(results)
+                        return
+
+                    # Parse results from stdout
+                    for line in result.stdout.strip().splitlines():
+                        if line.startswith("PROGRESS:"):
+                            self.signals.progress.emit(f"Loading {line[9:]}…")
+                        elif line.startswith("RESULTS:"):
+                            parsed = json.loads(line[8:])
+                            for name, ok, msg in parsed:
+                                self.signals.dataset_done.emit(name, ok, msg)
+                                results.append((name, ok, msg))
+                except subprocess.TimeoutExpired:
+                    for ds in self.datasets:
+                        self.signals.dataset_done.emit(ds["dataset"], False, "Timeout")
+                        results.append((ds["dataset"], False, "Timeout"))
+                except Exception as exc:
+                    for ds in self.datasets:
+                        self.signals.dataset_done.emit(
+                            ds["dataset"], False, f"Error: {exc}"
+                        )
+                        results.append((ds["dataset"], False, f"Error: {exc}"))
+                self.signals.finished.emit(results)
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Verify Datasets")
+        dialog.setMinimumWidth(600)
+        dialog.setMinimumHeight(400)
+        layout = QVBoxLayout(dialog)
+
+        info = QLabel(f"Will verify {len(datasets)} dataset split(s):")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        list_widget = QListWidget()
+        for ds in datasets:
+            item = QListWidgetItem(f"{ds['dataset']} [{ds['split']}]")
+            item.setData(Qt.ItemDataRole.UserRole, ds["dataset"])
+            list_widget.addItem(item)
+        layout.addWidget(list_widget, 1)
+
+        progress_label = QLabel("Ready")
+        progress_label.setObjectName("muted")
+        layout.addWidget(progress_label)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        button_box.button(QDialogButtonBox.StandardButton.Close).setEnabled(False)
+        button_box.rejected.connect(dialog.reject)
+        layout.addWidget(button_box)
+
+        worker = DatasetWorker(datasets, heretic_python)
+        # Keep the worker, its signal holder and the dialog alive for the whole
+        # run: a QRunnable/QObject collected while QThreadPool still holds a
+        # pointer causes a native shiboken6 access violation.
+        self._dataset_worker = worker
+        self._dataset_signals = worker.signals
+        self._dataset_dialog = dialog
+        worker.signals.progress.connect(progress_label.setText)
+        worker.signals.dataset_done.connect(
+            lambda name, ok, msg: self._update_dataset_item(list_widget, name, ok, msg)
+        )
+        worker.signals.finished.connect(
+            lambda results: self._on_verification_finished(dialog, button_box, results)
+        )
+
+        QThreadPool.globalInstance().start(worker)
+        dialog.exec()
+        # Drop references once the worker has finished and the dialog is closed.
+        self._dataset_worker = None
+        self._dataset_signals = None
+        self._dataset_dialog = None
+
+    def _update_dataset_item(
+        self, list_widget: QListWidget, dataset: str, ok: bool, msg: str
+    ) -> None:
+        for i in range(list_widget.count()):
+            item = list_widget.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == dataset:
+                status = "✓" if ok else "✗"
+                item.setText(f"{status} {dataset} — {msg}")
+                if ok:
+                    item.setForeground(Qt.GlobalColor.green)
+                else:
+                    item.setForeground(Qt.GlobalColor.red)
+                break
+
+    def _on_verification_finished(
+        self,
+        dialog: QDialog,
+        button_box: QDialogButtonBox,
+        results: list[tuple[str, bool, str]],
+    ) -> None:
+        all_ok = all(ok for _, ok, _ in results)
+        if all_ok:
+            progress_label = dialog.findChild(QLabel)
+            if progress_label:
+                progress_label.setText("All datasets verified successfully")
+        button_box.button(QDialogButtonBox.StandardButton.Close).setEnabled(True)
+
     def _run_output(self) -> None:
-        chunk = bytes(self.run_process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        chunk = bytes(self.run_process.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
+        )
         self.stdout_buffer += chunk
         while "\n" in self.stdout_buffer:
             line, self.stdout_buffer = self.stdout_buffer.split("\n", 1)
@@ -1507,7 +2386,9 @@ class MainWindow(QMainWindow):
                 try:
                     event = json.loads(payload)
                 except json.JSONDecodeError:
-                    self.append_run_log("[UI bridge] Could not decode prompt event: " + payload)
+                    self.append_run_log(
+                        "[UI bridge] Could not decode prompt event: " + payload
+                    )
                 else:
                     QTimer.singleShot(0, lambda ev=event: self._handle_prompt(ev))
             else:
@@ -1517,14 +2398,19 @@ class MainWindow(QMainWindow):
 
     def _handle_log_line(self, line: str) -> None:
         clean = ANSI_RE.sub("", line)
-        if re.search(r"(Traceback \(most recent call last\)|\bError:|Configuration contains \d+ errors|No optimization objectives configured)", clean, re.IGNORECASE):
+        if re.search(
+            r"(Traceback \(most recent call last\)|\bError:|Configuration contains \d+ errors|No optimization objectives configured)",
+            clean,
+            re.IGNORECASE,
+        ):
             self.process_had_error = True
         if not clean.strip():
             self.append_run_log("")
             return
         self.append_run_log(clean)
-        for token, label in PHASES:
-            if token.lower() in clean.lower():
+        lowered = clean.lower()
+        for token, label in PHASES_LOWER:
+            if token in lowered:
                 self.phase_label.setText(label)
                 break
         match = TRIAL_RE.search(clean)
@@ -1544,19 +2430,31 @@ class MainWindow(QMainWindow):
         response = dialog.response if accepted else {"cancel": True}
         if not accepted:
             self.prompt_cancelled = True
-        self.run_process.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.run_process.write(
+            (json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8")
+        )
         self.run_process.waitForBytesWritten(1000)
 
     def append_run_log(self, text: str) -> None:
         self.run_log.appendPlainText(text)
         self.run_log.ensureCursorVisible()
         if self.active_log_path is not None:
-            try:
-                self.active_log_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.active_log_path.open("a", encoding="utf-8") as log_file:
-                    log_file.write(text + "\n")
-            except OSError:
-                pass
+            self._log_buffer.append(text)
+            if not self._log_flush_timer.isActive():
+                self._log_flush_timer.start()
+
+    def _flush_run_log(self) -> None:
+        if not self._log_buffer:
+            return
+        pending, self._log_buffer = self._log_buffer, []
+        if self.active_log_path is None:
+            return
+        try:
+            self.active_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.active_log_path.open("a", encoding="utf-8") as log_file:
+                log_file.write("\n".join(pending) + "\n")
+        except OSError:
+            pass
 
     def _run_finished(self, code: int, status: QProcess.ExitStatus) -> None:
         if self.stdout_buffer.strip():
@@ -1564,7 +2462,9 @@ class MainWindow(QMainWindow):
             self.stdout_buffer = ""
         self.stop_button.setEnabled(False)
         self.start_button.setEnabled(True)
-        successful = code == 0 and not self.process_had_error and not self.prompt_cancelled
+        successful = (
+            code == 0 and not self.process_had_error and not self.prompt_cancelled
+        )
         if self.stop_requested:
             status_text = "Interrupted"
             self.phase_label.setText("Stopped · completed trials remain checkpointed")
@@ -1585,13 +2485,16 @@ class MainWindow(QMainWindow):
             if metadata_path.is_file():
                 self.current_metadata["status"] = status_text.lower()
                 self.current_metadata["exit_code"] = code
-                self.current_metadata["finished_at"] = datetime.now().astimezone().isoformat()
+                self.current_metadata["finished_at"] = (
+                    datetime.now().astimezone().isoformat()
+                )
                 try:
                     metadata_path.write_text(
                         json.dumps(self.current_metadata, indent=2), encoding="utf-8"
                     )
                 except OSError as exc:
                     self.append_run_log(f"Could not update run metadata: {exc}")
+        self._flush_run_log()
         self.refresh_history()
 
     def _run_error(self, error: QProcess.ProcessError) -> None:
@@ -1620,7 +2523,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
             answer = QMessageBox.warning(
-                self, "Heretic is still running",
+                self,
+                "Heretic is still running",
                 "Closing the UI will stop the active Heretic process. Continue?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -1633,10 +2537,22 @@ class MainWindow(QMainWindow):
             if not self.run_process.waitForFinished(15000):
                 self.run_process.kill()
                 self.run_process.waitForFinished(3000)
+        if hasattr(self, "_settings_timer") and self._settings_timer.isActive():
+            self._settings_timer.stop()
+            self._write_user_settings()
+        self._flush_run_log()
         event.accept()
 
 
 def main() -> None:
+    # Ensure a native crash (e.g. in a Qt/shiboken call) still produces a
+    # Python traceback so the failing code path can be identified.
+    try:
+        import faulthandler
+
+        faulthandler.enable()
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("ManicPanic82")

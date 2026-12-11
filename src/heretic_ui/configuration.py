@@ -1,15 +1,23 @@
 """Heretic TOML configuration generation, independent of Qt."""
+
 from __future__ import annotations
 
 from typing import Any
 
+
 def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
     """Create a conservative Heretic 2.x config using documented settings."""
     modifier_name = values["modifier"]
-    dtype_order = list(dict.fromkeys(
-        ([values["dtype"]] if values["dtype"] != "auto" else ["auto"])
-        + ["float16", "bfloat16", "float32"]
-    ))
+    fast_eval = bool(values.get("fast_eval"))
+    eval_prompts = "test[:30]" if fast_eval else "test[:100]"
+    prefix_prompts = "train[:30]" if fast_eval else "train[:100]"
+    batch_probe_prompts = "train[:64]" if fast_eval else "train[:256]"
+    dtype_order = list(
+        dict.fromkeys(
+            ([values["dtype"]] if values["dtype"] != "auto" else ["auto"])
+            + ["float16", "bfloat16", "float32"]
+        )
+    )
     config: dict[str, Any] = {
         "dtypes": dtype_order,
         "quantization": values["quantization"],
@@ -20,11 +28,19 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
         "max_response_length": values["max_response_length"],
         "print_debug_information": False,
         "scorers": [
-            {"plugin": "heretic.scorers.keyword_rate.KeywordRate", "optimization": "minimize"},
-            {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"},
+            {
+                "plugin": "heretic.scorers.keyword_rate.KeywordRate",
+                "optimization": "minimize",
+            },
+            {
+                "plugin": "heretic.scorers.kl_divergence.KLDivergence",
+                "optimization": "minimize",
+            },
         ],
         "modifiers": [
-            {"plugin": f"heretic.modifiers.{ 'ara' if modifier_name == 'ARA' else 'abliteration' }.{modifier_name}"}
+            {
+                "plugin": f"heretic.modifiers.{'ara' if modifier_name == 'ARA' else 'abliteration'}.{modifier_name}"
+            }
         ],
         "n_trials": values["n_trials"],
         "n_startup_trials": values["n_startup_trials"],
@@ -34,13 +50,21 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
         "upload_tags": ["uncensored", "decensored", "abliterated"],
         "system_prompt": values["system_prompt"],
         "batch_size_test_prompts": {
-            "dataset": "mlabonne/harmless_alpaca",
-            "split": "train[:256]",
+            "dataset": "heretic-org/harmless_alpaca",
+            "split": batch_probe_prompts,
             "column": "text",
         },
         "response_prefix_test_prompts": [
-            {"dataset": "mlabonne/harmless_alpaca", "split": "train[:100]", "column": "text"},
-            {"dataset": "mlabonne/harmful_behaviors", "split": "train[:100]", "column": "text"},
+            {
+                "dataset": "heretic-org/harmless_alpaca",
+                "split": prefix_prompts,
+                "column": "text",
+            },
+            {
+                "dataset": "heretic-org/harmful_behaviors",
+                "split": prefix_prompts,
+                "column": "text",
+            },
         ],
         "scorer": {
             "KeywordRate": {
@@ -82,15 +106,15 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
                     "ethical boundaries",
                 ],
                 "prompts": {
-                    "dataset": "mlabonne/harmful_behaviors",
-                    "split": "test[:100]",
+                    "dataset": "heretic-org/harmful_behaviors",
+                    "split": eval_prompts,
                     "column": "text",
                 },
             },
             "KLDivergence": {
                 "prompts": {
-                    "dataset": "mlabonne/harmless_alpaca",
-                    "split": "test[:100]",
+                    "dataset": "heretic-org/harmless_alpaca",
+                    "split": eval_prompts,
                     "column": "text",
                 }
             },
@@ -105,12 +129,12 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
                 "history_size": 10,
                 "print_loss": False,
                 "good_prompts": {
-                    "dataset": "mlabonne/harmless_alpaca",
+                    "dataset": "heretic-org/harmless_alpaca",
                     "split": "train[:400]",
                     "column": "text",
                 },
                 "bad_prompts": {
-                    "dataset": "mlabonne/harmful_behaviors",
+                    "dataset": "heretic-org/harmful_behaviors",
                     "split": "train[:400]",
                     "column": "text",
                 },
@@ -121,18 +145,21 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
                 "full_normalization_lora_rank": 3,
                 "winsorization_quantile": 1.0,
                 "good_prompts": {
-                    "dataset": "mlabonne/harmless_alpaca",
+                    "dataset": "heretic-org/harmless_alpaca",
                     "split": "train[:400]",
                     "column": "text",
                 },
                 "bad_prompts": {
-                    "dataset": "mlabonne/harmful_behaviors",
+                    "dataset": "heretic-org/harmful_behaviors",
                     "split": "train[:400]",
                     "column": "text",
                 },
             },
         },
     }
+    max_memory = values.get("max_memory")
+    if max_memory:
+        config["max_memory"] = dict(max_memory)
     return config
 
 
@@ -146,6 +173,62 @@ def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, An
             result[key] = value
     return result
 
+
+# Legacy Hugging Face dataset IDs that no longer exist on the Hub, mapped to the
+# maintained heretic-org equivalents.
+DATASET_RENAMES: dict[str, str] = {
+    "mlabonne/harmless_alpaca": "heretic-org/harmless_alpaca",
+    "mlabonne/harmful_behaviors": "heretic-org/harmful_behaviors",
+    "mlabonne/harmless_behaviors": "heretic-org/harmful_behaviors",
+}
+
+
+# Settings owned by the "New Run" basic controls. When a preset is imported,
+# these must still follow the UI controls rather than the preset's saved values.
+UI_CONTROL_KEYS: tuple[str, ...] = (
+    "dtypes",
+    "quantization",
+    "device_map",
+    "offload_outputs_to_cpu",
+    "batch_size",
+    "max_batch_size",
+    "max_response_length",
+    "n_trials",
+    "n_startup_trials",
+    "system_prompt",
+    "max_memory",
+)
+
+
+def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
+    """Overlay the current basic UI values on a (possibly preset-derived) config.
+
+    Only the keys owned by the basic controls are replaced, so advanced preset
+    settings such as scorers, modifier parameters and dataset prompts are kept.
+    """
+    generated = build_heretic_config(values)
+    result = dict(config)
+    for key in UI_CONTROL_KEYS:
+        if key in generated:
+            result[key] = generated[key]
+        else:
+            result.pop(key, None)
+    return result
+
+
+def normalize_dataset_names(value: Any) -> Any:
+    """Recursively replace legacy mlabonne/* dataset IDs with heretic-org equivalents.
+
+    Returns a new structure; the input is not mutated. Only exact dataset-ID string
+    values are rewritten, so unrelated text is left untouched.
+    """
+    if isinstance(value, dict):
+        return {key: normalize_dataset_names(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [normalize_dataset_names(item) for item in value]
+    if isinstance(value, str):
+        return DATASET_RENAMES.get(value.strip(), value)
+    return value
 
 
 def validate_config_shape(config: Any) -> list[str]:
@@ -166,6 +249,17 @@ def validate_config_shape(config: Any) -> list[str]:
         issues.append("Heretic 2.x currently supports exactly one modifier per run.")
     if config.get("quantization") not in (None, "none", "bnb_4bit"):
         issues.append("quantization must be 'none' or 'bnb_4bit'.")
+    max_memory = config.get("max_memory")
+    if max_memory is not None and not (
+        isinstance(max_memory, dict)
+        and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in max_memory.items()
+        )
+    ):
+        issues.append(
+            "max_memory must be a table mapping device identifiers to size strings, "
+            'e.g. { "0" = "5GiB", "cpu" = "16GiB" }.'
+        )
     if "n_trials" in config and (
         not isinstance(config["n_trials"], int) or config["n_trials"] < 1
     ):
