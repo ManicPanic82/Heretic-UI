@@ -25,6 +25,7 @@ def test_main_window_builds_all_pages_and_controls():
     assert window.progress.value() == 0
     assert window.config_editor.toPlainText()
     assert window.history_list.count() >= 0
+    assert window.run_log.document().maximumBlockCount() == 20_000
     window.fast_eval.setChecked(True)
     assert window._run_values()["fast_eval"] is True
     window.fast_eval.setChecked(False)
@@ -63,6 +64,14 @@ def test_main_window_builds_all_pages_and_controls():
     assert intro.text() == "Will verify 2 dataset split(s):"
     assert "1/2 succeeded" in progress.text()
     assert buttons.button(QDialogButtonBox.StandardButton.Close).isEnabled()
+
+    # Clearing while display output is queued must not allow those lines to reappear.
+    window.append_run_log("queued line that should be discarded")
+    assert window._display_log_buffer
+    window.clear_run_log()
+    app.processEvents()
+    assert window.run_log.toPlainText() == ""
+    assert window._display_log_buffer == []
 
     window.close()
     app.processEvents()
