@@ -1564,7 +1564,23 @@ class MainWindow(QMainWindow):
                 status = metadata.get("status", "saved")
                 checkpoint = heretic_checkpoint_path(folder, model).is_file()
                 marker = "checkpoint available" if checkpoint else "no checkpoint"
-                item = QListWidgetItem(f"{folder.name}\n{model} · {status} · {marker}")
+                performance = metadata.get("performance") or {}
+                elapsed = performance.get("elapsed_seconds")
+                trial_rate = performance.get("average_seconds_between_trial_starts")
+                details = []
+                if isinstance(elapsed, (int, float)):
+                    details.append(f"{elapsed / 60:.1f} min")
+                if isinstance(trial_rate, (int, float)):
+                    details.append(f"{trial_rate:.1f} s/trial")
+                timing = " · ".join(details)
+                suffix = f" · {timing}" if timing else ""
+                item = QListWidgetItem(
+                    f"{folder.name}\n{model} · {status} · {marker}{suffix}"
+                )
+                if performance:
+                    item.setToolTip(
+                        "Performance report: " + str(folder / "performance.json")
+                    )
             except Exception as exc:
                 item = QListWidgetItem(f"{folder.name}\nMetadata error: {exc}")
             item.setData(Qt.ItemDataRole.UserRole, str(folder))
