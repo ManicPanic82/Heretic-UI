@@ -21,6 +21,16 @@ def test_cuda_device_visibility_handles_mixed_and_unsupported_devices():
     assert cuda_device_visibility([], 0) == ""
 
 
+def test_max_memory_keys_follow_cuda_visible_device_renumbering():
+    from heretic_ui.runtime import remap_max_memory_for_cuda_visibility
+
+    source = {"1": "3GiB", "2": "4GiB", "cpu": "16GiB"}
+    assert remap_max_memory_for_cuda_visibility(source, "1,2") == {
+        "0": "3GiB", "1": "4GiB", "cpu": "16GiB"
+    }
+    assert remap_max_memory_for_cuda_visibility(source, None) == source
+
+
 def test_cuda_device_visibility_rejects_invalid_indices():
     from heretic_ui.runtime import cuda_device_visibility
 
