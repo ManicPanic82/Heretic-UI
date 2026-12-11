@@ -213,11 +213,11 @@ class OllamaLister(QObject):
 
 
 def supported_cuda_devices(python_path: Path) -> str | None:
-    """Return a comma-separated list of CUDA device indices with compute capability >= 6.0.
+    """Return the CUDA visibility mask for bitsandbytes 4-bit.
 
-    bitsandbytes 4-bit quantization requires sm_60 or newer. Older GPUs (e.g.
-    GTX 980, sm_52) being visible makes bitsandbytes fail with 'named symbol not
-    found'. Returns None when no filtering is needed.
+    None means all detected devices are supported. An empty string means no
+    compatible CUDA device is available. Probe failures raise RuntimeError so
+    a 4-bit run never silently proceeds with an unknown GPU configuration.
     """
     script = r"""
 import json, torch
@@ -241,15 +241,24 @@ print(json.dumps({"supported": supported, "total": total}))
             check=False,
         )
         if result.returncode != 0:
-            return None
-        data = json.loads(result.stdout.strip().splitlines()[-1])
+            raise RuntimeError((result.stderr or result.stdout).strip() or "CUDA probe failed")
+        lines = result.stdout.strip().splitlines()
+        if not lines:
+            raise RuntimeError("CUDA probe returned no data")
+        data = json.loads(lines[-1])
         indices, total = data["supported"], data["total"]
-        # No filtering needed if every device is supported, or none are.
-        if not indices or len(indices) == total:
+        if not isinstance(total, int) or total < 0 or not isinstance(indices, list):
+            raise ValueError("Invalid CUDA probe response")
+        if any(not isinstance(i, int) or i < 0 or i >= total for i in indices):
+            raise ValueError("CUDA probe returned an invalid device index")
+        indices = sorted(set(indices))
+        if total == 0 or not indices:
+            return ""
+        if len(indices) == total:
             return None
         return ",".join(str(i) for i in indices)
-    except Exception:
-        return None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Could not verify CUDA device compatibility: {exc}") from exc
 
 
 def probe_python(python_path: Path) -> dict[str, Any]:
@@ -735,8 +744,9 @@ class MainWindow(QMainWindow):
             'e.g. { "0" = "5GiB", "cpu" = "16GiB" }'
         )
         self.max_memory_edit.setToolTip(
-            "Optional per-device memory caps passed to Accelerate. Unlisted GPUs are excluded - "
-            'cap GPU 0 and allow CPU offload to avoid unsupported GPUs, e.g. { "0" = "5GiB", "cpu" = "16GiB" }.'
+            "Optional per-device memory caps passed to Accelerate. Unlisted devices use "
+            "Accelerate defaults; add entries for devices you want to cap, e.g. "
+            '{ "0" = "5GiB", "cpu" = "16GiB" }.'
         )
         form.addRow("Memory limits (max_memory)", self.max_memory_edit)
 
@@ -1854,13 +1864,39 @@ class MainWindow(QMainWindow):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")
         env.insert("PYTHONUNBUFFERED", "1")
-        # Hide GPUs that bitsandbytes cannot use (compute capability < 6.0).
-        # Leaving an unsupported GPU visible makes bitsandbytes 4-bit fail with
-        # "named symbol not found" in ops.cu.
-        cuda_devices = supported_cuda_devices(self.env_python)
-        if cuda_devices:
-            env.insert("CUDA_VISIBLE_DEVICES", cuda_devices)
-            self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
+        # Only bitsandbytes 4-bit requires SM60+ filtering. Keep older GPUs
+        # visible for other quantization modes.
+        launch_config: dict[str, Any] = {}
+        if config_path:
+            try:
+                launch_config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                QMessageBox.critical(self, "Could not read run configuration", str(exc))
+                self.phase_label.setText("Configuration error")
+                return
+        if launch_config.get("quantization") == "bnb_4bit":
+            try:
+                cuda_devices = supported_cuda_devices(self.env_python)
+            except RuntimeError as exc:
+                QMessageBox.critical(
+                    self, "Could not verify GPU compatibility",
+                    "The run was not started because bitsandbytes GPU compatibility "
+                    f"could not be verified.\n\n{exc}",
+                )
+                self.phase_label.setText("GPU compatibility check failed")
+                return
+            if cuda_devices == "":
+                QMessageBox.critical(
+                    self, "No compatible GPU",
+                    "bitsandbytes 4-bit requires a CUDA GPU with compute capability "
+                    "6.0 or newer. No compatible GPU was detected. Choose another "
+                    "quantization mode or use a compatible GPU.",
+                )
+                self.phase_label.setText("No compatible GPU")
+                return
+            if cuda_devices is not None:
+                env.insert("CUDA_VISIBLE_DEVICES", cuda_devices)
+                self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
         if config_path:
             env.insert("HERETIC_CONFIG_FILE", str(config_path.resolve()))
         else:
@@ -2033,6 +2069,7 @@ class MainWindow(QMainWindow):
             "offload": self.offload.isChecked(),
             "system_prompt": self.system_prompt.text(),
             "max_memory": self._parse_max_memory()[0],
+            "fast_eval": self.fast_eval.isChecked(),
         }
 
     def start_run(self) -> None:
@@ -2343,7 +2380,9 @@ class MainWindow(QMainWindow):
             lambda name, ok, msg: self._update_dataset_item(list_widget, name, ok, msg)
         )
         worker.signals.finished.connect(
-            lambda results: self._on_verification_finished(dialog, button_box, results)
+            lambda results: self._on_verification_finished(
+                dialog, button_box, progress_label, results
+            )
         )
 
         QThreadPool.globalInstance().start(worker)
@@ -2371,13 +2410,21 @@ class MainWindow(QMainWindow):
         self,
         dialog: QDialog,
         button_box: QDialogButtonBox,
+        progress_label: QLabel,
         results: list[tuple[str, bool, str]],
     ) -> None:
-        all_ok = all(ok for _, ok, _ in results)
-        if all_ok:
-            progress_label = dialog.findChild(QLabel)
-            if progress_label:
-                progress_label.setText("All datasets verified successfully")
+        total = len(results)
+        succeeded = sum(1 for _, ok, _ in results if ok)
+        failed = total - succeeded
+        if failed:
+            progress_label.setText(
+                f"Dataset verification finished: {succeeded}/{total} succeeded, "
+                f"{failed} failed. Select a failed dataset for details."
+            )
+        else:
+            progress_label.setText(
+                f"All {total} dataset split(s) verified successfully."
+            )
         button_box.button(QDialogButtonBox.StandardButton.Close).setEnabled(True)
 
     def _run_output(self) -> None:
