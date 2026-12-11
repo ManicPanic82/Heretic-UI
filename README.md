@@ -41,6 +41,9 @@ The PyPI release page lists Heretic 2.1.0, published on 8 November 2026. The ori
 - Live engine output, phase detection and trial counter.
 - Native dialogs for checkpoint decisions, Pareto trial selection, additional trials, export strategy, save folder, Hugging Face upload/visibility/reproducibility options, chat and benchmark selection.
 - A Run History screen to reopen a run folder and resume/view its checkpoint results.
+- Quick, Balanced and Quality speed profiles that adjust only trial counts and the existing fast-evaluation setting; all other hardware and optimizer settings remain under your control.
+- Per-run performance reports (`performance.json`) with wall-clock duration, observed phase/trial timing and sampled CPU, RAM, GPU utilization, VRAM and temperature. Run History shows elapsed time and average time between trials for comparison.
+- Batched log rendering to reduce UI repaint overhead during high-volume optimizer output.
 - Graceful interrupt requests so Heretic can finish the current operation and preserve completed trials where supported. A timed forced stop remains available if a process will not exit.
 
 ### Reproduction and Grimoire
