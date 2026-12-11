@@ -29,6 +29,7 @@ from .configuration import (
     normalize_dataset_names,
     validate_config_shape,
 )
+from .performance import RunProfiler, speed_profile_values
 from .runtime import (
     discover_runs,
     heretic_checkpoint_path,
@@ -446,8 +447,14 @@ class MainWindow(QMainWindow):
         self._log_flush_timer.setSingleShot(True)
         self._log_flush_timer.setInterval(400)
         self._log_flush_timer.timeout.connect(self._flush_run_log)
+        self._display_log_buffer: list[str] = []
+        self._display_log_timer = QTimer(self)
+        self._display_log_timer.setSingleShot(True)
+        self._display_log_timer.setInterval(100)
+        self._display_log_timer.timeout.connect(self._flush_display_log)
         self.current_run_dir: Path | None = None
         self.current_metadata: dict[str, Any] = {}
+        self.run_profiler: RunProfiler | None = None
         self.active_log_path: Path | None = None
         self.active_process_kind = "run"
         self.config_editor_manual = False
@@ -828,6 +835,19 @@ class MainWindow(QMainWindow):
             "on each trial. Trial and startup counts stay as configured above."
         )
         layout.addWidget(self.fast_eval)
+
+        self.speed_profile_combo = QComboBox()
+        self.speed_profile_combo.addItem("Manual (keep current settings)", None)
+        self.speed_profile_combo.addItem("Quick experiment · 10 trials · fast evaluation", "quick")
+        self.speed_profile_combo.addItem("Balanced · 50 trials · fast evaluation", "balanced")
+        self.speed_profile_combo.addItem("Quality · 100 trials · full evaluation", "quality")
+        self.speed_profile_combo.setToolTip(
+            "Applies trial count, startup trial count and evaluation size only. "
+            "You can edit every setting afterwards; this does not change dtype, batch size or GPU selection."
+        )
+        self.speed_profile_combo.currentIndexChanged.connect(self._apply_speed_profile)
+        layout.addWidget(QLabel("Run speed profile"))
+        layout.addWidget(self.speed_profile_combo)
 
         preset_row = QHBoxLayout()
         self.config_source_label = QLabel("Using built-in refusal-suppression defaults")
@@ -1544,7 +1564,23 @@ class MainWindow(QMainWindow):
                 status = metadata.get("status", "saved")
                 checkpoint = heretic_checkpoint_path(folder, model).is_file()
                 marker = "checkpoint available" if checkpoint else "no checkpoint"
-                item = QListWidgetItem(f"{folder.name}\n{model} · {status} · {marker}")
+                performance = metadata.get("performance") or {}
+                elapsed = performance.get("elapsed_seconds")
+                trial_rate = performance.get("average_seconds_between_trial_starts")
+                details = []
+                if isinstance(elapsed, (int, float)):
+                    details.append(f"{elapsed / 60:.1f} min")
+                if isinstance(trial_rate, (int, float)):
+                    details.append(f"{trial_rate:.1f} s/trial")
+                timing = " · ".join(details)
+                suffix = f" · {timing}" if timing else ""
+                item = QListWidgetItem(
+                    f"{folder.name}\n{model} · {status} · {marker}{suffix}"
+                )
+                if performance:
+                    item.setToolTip(
+                        "Performance report: " + str(folder / "performance.json")
+                    )
             except Exception as exc:
                 item = QListWidgetItem(f"{folder.name}\nMetadata error: {exc}")
             item.setData(Qt.ItemDataRole.UserRole, str(folder))
@@ -1879,6 +1915,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
+        self.run_profiler = RunProfiler()
+        self._flush_display_log()
         self._flush_run_log()
         self.active_log_path = run_dir / "heretic-ui.log"
         self.process_had_error = False
@@ -2034,6 +2072,12 @@ class MainWindow(QMainWindow):
                 "System memory",
                 f"{ram.percent:.0f}% · {ram.used / (1024**3):.1f}/{ram.total / (1024**3):.1f} GB",
             )
+            if self.run_profiler is not None and self.run_process.state() != QProcess.ProcessState.NotRunning:
+                self.run_profiler.record_resource_sample(
+                    cpu_percent=cpu,
+                    ram_percent=ram.percent,
+                    ram_used_gb=ram.used / (1024**3),
+                )
         except Exception:
             pass
         if self._gpu_query.state() == QProcess.ProcessState.NotRunning:
@@ -2069,6 +2113,17 @@ class MainWindow(QMainWindow):
                 name, utilization, used, total, temperature = fields[:5]
                 gpu_lines.append(f"{name} · {utilization}%")
                 memory_lines.append(f"{used}/{total} MiB · {temperature}°C")
+                if self.run_profiler is not None and self.run_process.state() != QProcess.ProcessState.NotRunning:
+                    try:
+                        self.run_profiler.record_resource_sample(
+                            **{
+                                f"gpu_{len(gpu_lines) - 1}_utilization_percent": float(utilization),
+                                f"gpu_{len(gpu_lines) - 1}_memory_used_mib": float(used),
+                                f"gpu_{len(gpu_lines) - 1}_temperature_c": float(temperature),
+                            }
+                        )
+                    except ValueError:
+                        pass
             if gpu_lines:
                 self._set_card(self.gpu_metric, "GPU", "\n".join(gpu_lines))
                 self._set_card(self.vram_metric, "GPU memory", "\n".join(memory_lines))
@@ -2112,6 +2167,28 @@ class MainWindow(QMainWindow):
                 'Memory limits must be a table of strings, e.g. { "0" = "5GiB", "cpu" = "16GiB" }.',
             )
         return parsed, None
+
+    def _apply_speed_profile(self, index: int) -> None:
+        name = self.speed_profile_combo.itemData(index)
+        if name is None:
+            return
+        values = speed_profile_values(str(name))
+        self.trials.setValue(values["n_trials"])
+        self.startup_trials.setValue(values["n_startup_trials"])
+        self.fast_eval.setChecked(values["fast_eval"])
+        if self.config_editor_manual:
+            # Keep hand-edited advanced settings while applying only the basic
+            # controls represented by the selected speed profile.
+            try:
+                manual_config = tomllib.loads(self.config_editor.toPlainText())
+                updated = apply_ui_controls(manual_config, self._run_values())
+            except Exception:
+                return
+            self.config_editor.blockSignals(True)
+            self.config_editor.setPlainText(tomli_w.dumps(updated))
+            self.config_editor.blockSignals(False)
+        else:
+            self.refresh_config_editor()
 
     def _run_values(self) -> dict[str, Any]:
         return {
@@ -2197,6 +2274,7 @@ class MainWindow(QMainWindow):
         self.current_metadata = {
             "model": model,
             "mode": "run",
+            "speed_profile": self.speed_profile_combo.currentData(),
             "heretic_version": info.get("heretic"),
             "torch_version": info.get("torch"),
             "environment": info,
@@ -2518,6 +2596,8 @@ class MainWindow(QMainWindow):
         if not clean.strip():
             self.append_run_log("")
             return
+        if self.run_profiler is not None:
+            self.run_profiler.record_log(clean)
         self.append_run_log(clean)
         lowered = clean.lower()
         for token, label in PHASES_LOWER:
@@ -2547,12 +2627,22 @@ class MainWindow(QMainWindow):
         self.run_process.waitForBytesWritten(1000)
 
     def append_run_log(self, text: str) -> None:
-        self.run_log.appendPlainText(text)
-        self.run_log.ensureCursorVisible()
+        # Coalesce bursts of subprocess output to avoid repainting the entire
+        # QTextDocument for every line emitted by the optimizer.
+        self._display_log_buffer.append(text)
+        if not self._display_log_timer.isActive():
+            self._display_log_timer.start()
         if self.active_log_path is not None:
             self._log_buffer.append(text)
             if not self._log_flush_timer.isActive():
                 self._log_flush_timer.start()
+
+    def _flush_display_log(self) -> None:
+        if not self._display_log_buffer:
+            return
+        pending, self._display_log_buffer = self._display_log_buffer, []
+        self.run_log.appendPlainText("\n".join(pending))
+        self.run_log.ensureCursorVisible()
 
     def _flush_run_log(self) -> None:
         if not self._log_buffer:
@@ -2599,12 +2689,32 @@ class MainWindow(QMainWindow):
                 self.current_metadata["finished_at"] = (
                     datetime.now().astimezone().isoformat()
                 )
+                if self.run_profiler is not None:
+                    report = self.run_profiler.finish()
+                    report_name = (
+                        "performance-export.json"
+                        if self.active_process_kind == "export"
+                        else "performance.json"
+                    )
+                    metadata_key = (
+                        "export_performance"
+                        if self.active_process_kind == "export"
+                        else "performance"
+                    )
+                    self.current_metadata[metadata_key] = report
+                    try:
+                        (self.current_run_dir / report_name).write_text(
+                            json.dumps(report, indent=2), encoding="utf-8"
+                        )
+                    except OSError as exc:
+                        self.append_run_log(f"Could not save performance report: {exc}")
                 try:
                     metadata_path.write_text(
                         json.dumps(self.current_metadata, indent=2), encoding="utf-8"
                     )
                 except OSError as exc:
                     self.append_run_log(f"Could not update run metadata: {exc}")
+        self._flush_display_log()
         self._flush_run_log()
         self.refresh_history()
 
@@ -2651,6 +2761,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_settings_timer") and self._settings_timer.isActive():
             self._settings_timer.stop()
             self._write_user_settings()
+        self._flush_display_log()
         self._flush_run_log()
         event.accept()
 
