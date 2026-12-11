@@ -60,10 +60,12 @@ class RunProfiler:
         if match:
             current, total = int(match.group(1)), int(match.group(2))
             self.trial_total = total
-            if self.last_trial_at is not None and current > (self.trial_numbers[-1] if self.trial_numbers else 0):
-                self.trial_seconds.append(max(0.0, now - self.last_trial_at))
-            self.trial_numbers.append(current)
-            self.last_trial_at = now
+            previous = self.trial_numbers[-1] if self.trial_numbers else 0
+            if current > previous:
+                if self.last_trial_at is not None:
+                    self.trial_seconds.append(max(0.0, now - self.last_trial_at))
+                self.trial_numbers.append(current)
+                self.last_trial_at = now
 
     def record_resource_sample(self, **metrics: float) -> None:
         sample = {
