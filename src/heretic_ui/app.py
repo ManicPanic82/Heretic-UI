@@ -34,6 +34,7 @@ from .runtime import (
     is_heretic_v2,
     load_run_metadata,
     is_supported_torch,
+    cuda_device_visibility,
 )
 
 try:
@@ -241,24 +242,21 @@ print(json.dumps({"supported": supported, "total": total}))
             check=False,
         )
         if result.returncode != 0:
-            raise RuntimeError((result.stderr or result.stdout).strip() or "CUDA probe failed")
+            raise RuntimeError(
+                (result.stderr or result.stdout).strip() or "CUDA probe failed"
+            )
         lines = result.stdout.strip().splitlines()
         if not lines:
-            raise RuntimeError("CUDA probe returned no data")
+            raise ValueError("CUDA probe returned no data")
         data = json.loads(lines[-1])
-        indices, total = data["supported"], data["total"]
-        if not isinstance(total, int) or total < 0 or not isinstance(indices, list):
-            raise ValueError("Invalid CUDA probe response")
-        if any(not isinstance(i, int) or i < 0 or i >= total for i in indices):
-            raise ValueError("CUDA probe returned an invalid device index")
-        indices = sorted(set(indices))
-        if total == 0 or not indices:
-            return ""
-        if len(indices) == total:
-            return None
-        return ",".join(str(i) for i in indices)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError) as exc:
-        raise RuntimeError(f"Could not verify CUDA device compatibility: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("CUDA probe returned an unexpected response")
+        indices, total = data.get("supported"), data.get("total")
+        return cuda_device_visibility(indices, total)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"Could not verify CUDA device compatibility: {exc}"
+        ) from exc
 
 
 def probe_python(python_path: Path) -> dict[str, Any]:
