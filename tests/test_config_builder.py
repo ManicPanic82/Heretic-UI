@@ -19,6 +19,7 @@ def base_values():
         "max_response_length": 128,
         "offload": True,
         "system_prompt": "Be helpful.",
+        "fast_eval": False,
     }
 
 
@@ -35,6 +36,31 @@ def test_default_config_uses_supported_heretic_2x_plugins():
     )
     assert config["modifiers"][0]["plugin"] == "heretic.modifiers.ara.ARA"
     assert config["modifier"]["ARA"]["preserve_row_magnitudes"] is True
+
+
+def test_fast_eval_uses_smaller_prompt_splits():
+    values = base_values()
+    values["fast_eval"] = True
+    config = build_heretic_config(values)
+    assert config["batch_size_test_prompts"]["split"] == "train[:64]"
+    assert all(item["split"] == "train[:30]" for item in config["response_prefix_test_prompts"])
+    assert config["scorer"]["KeywordRate"]["prompts"]["split"] == "test[:30]"
+    assert config["scorer"]["KLDivergence"]["prompts"]["split"] == "test[:30]"
+
+
+def test_fast_eval_ui_control_preserves_imported_preset_customizations():
+    values = base_values()
+    values["fast_eval"] = True
+    preset = build_heretic_config(base_values())
+    preset["scorer"]["KeywordRate"]["score_name"] = "Custom score"
+    preset["scorer"]["KeywordRate"]["prompts"]["dataset"] = "custom/dataset"
+    preset["response_prefix_test_prompts"][0]["column"] = "prompt"
+    result = apply_ui_controls(preset, values)
+    assert result["scorer"]["KeywordRate"]["score_name"] == "Custom score"
+    assert result["scorer"]["KeywordRate"]["prompts"]["dataset"] == "custom/dataset"
+    assert result["scorer"]["KeywordRate"]["prompts"]["split"] == "test[:30]"
+    assert result["response_prefix_test_prompts"][0]["column"] == "prompt"
+    assert result["response_prefix_test_prompts"][0]["split"] == "train[:30]"
 
 
 def test_abliteration_modifier_selects_abliteration_plugin():
