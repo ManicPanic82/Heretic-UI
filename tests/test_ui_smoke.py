@@ -28,7 +28,13 @@ def test_main_window_builds_all_pages_and_controls():
     window.fast_eval.setChecked(True)
     assert window._run_values()["fast_eval"] is True
     window.fast_eval.setChecked(False)
+    window.config_editor.setPlainText(
+        'custom_top_level = "preserved"\\n' + window.config_editor.toPlainText()
+    )
+    window.config_editor_manual = True
     window.speed_profile_combo.setCurrentIndex(1)
+    assert window.config_editor_manual is True
+    assert 'custom_top_level = "preserved"' in window.config_editor.toPlainText()
     assert window.trials.value() == 10
     assert window.startup_trials.value() == 5
     assert window.fast_eval.isChecked() is True
