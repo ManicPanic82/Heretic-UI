@@ -69,6 +69,26 @@ def validate_config_shape(config: Any) -> list[str]:
     return issues
 
 
+def cuda_device_visibility(supported: list[int], total: int) -> str | None:
+    """Build CUDA_VISIBLE_DEVICES for supported physical device indices.
+
+    None means every device is supported; an empty string means none are.
+    """
+    if not isinstance(total, int) or total < 0:
+        raise ValueError("total must be a non-negative integer")
+    if not isinstance(supported, list) or any(
+        not isinstance(index, int) or index < 0 or index >= total
+        for index in supported
+    ):
+        raise ValueError("supported device indices must be within the detected range")
+    indices = sorted(set(supported))
+    if total == 0 or not indices:
+        return ""
+    if len(indices) == total:
+        return None
+    return ",".join(str(index) for index in indices)
+
+
 def is_supported_torch(version: str | None) -> bool:
     """Heretic's documented minimum is PyTorch 2.6."""
     if not version:
