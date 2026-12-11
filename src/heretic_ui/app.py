@@ -35,6 +35,7 @@ from .runtime import (
     load_run_metadata,
     is_supported_torch,
     cuda_device_visibility,
+    remap_max_memory_for_cuda_visibility,
 )
 
 try:
@@ -1832,6 +1833,19 @@ class MainWindow(QMainWindow):
             return None
         return info
 
+    def _mark_launch_failed(self, run_dir: Path, reason: str) -> None:
+        """Persist a pre-launch failure instead of leaving a run marked active."""
+        self.current_metadata["status"] = "failed"
+        self.current_metadata["failure_reason"] = reason
+        metadata_path = run_dir / "heretic-ui-run.json"
+        try:
+            metadata_path.write_text(
+                json.dumps(self.current_metadata, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            self.append_run_log(f"Could not save launch failure metadata: {exc}")
+        self.refresh_history()
+
     def _launch_runner(
         self,
         model: str,
@@ -1871,6 +1885,7 @@ class MainWindow(QMainWindow):
             except (OSError, tomllib.TOMLDecodeError) as exc:
                 QMessageBox.critical(self, "Could not read run configuration", str(exc))
                 self.phase_label.setText("Configuration error")
+                self._mark_launch_failed(run_dir, str(exc))
                 return
         if launch_config.get("quantization") == "bnb_4bit":
             try:
@@ -1882,6 +1897,7 @@ class MainWindow(QMainWindow):
                     f"could not be verified.\n\n{exc}",
                 )
                 self.phase_label.setText("GPU compatibility check failed")
+                self._mark_launch_failed(run_dir, str(exc))
                 return
             if cuda_devices == "":
                 QMessageBox.critical(
@@ -1891,10 +1907,28 @@ class MainWindow(QMainWindow):
                     "quantization mode or use a compatible GPU.",
                 )
                 self.phase_label.setText("No compatible GPU")
+                self._mark_launch_failed(
+                    run_dir, "No CUDA GPU with compute capability 6.0 or newer was detected."
+                )
                 return
             if cuda_devices is not None:
                 env.insert("CUDA_VISIBLE_DEVICES", cuda_devices)
                 self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
+                max_memory = launch_config.get("max_memory")
+                if isinstance(max_memory, dict):
+                    launch_config["max_memory"] = remap_max_memory_for_cuda_visibility(
+                        max_memory, cuda_devices
+                    )
+                    config_path.write_text(
+                        tomli_w.dumps(launch_config), encoding="utf-8"
+                    )
+                    self.current_metadata["config"] = launch_config
+                    metadata_path = run_dir / "heretic-ui-run.json"
+                    if metadata_path.is_file():
+                        metadata_path.write_text(
+                            json.dumps(self.current_metadata, indent=2),
+                            encoding="utf-8",
+                        )
         if config_path:
             env.insert("HERETIC_CONFIG_FILE", str(config_path.resolve()))
         else:
