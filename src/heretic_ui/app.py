@@ -1854,6 +1854,13 @@ class MainWindow(QMainWindow):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")
         env.insert("PYTHONUNBUFFERED", "1")
+        # Hide GPUs that bitsandbytes cannot use (compute capability < 6.0).
+        # Leaving an unsupported GPU visible makes bitsandbytes 4-bit fail with
+        # "named symbol not found" in ops.cu.
+        cuda_devices = supported_cuda_devices(self.env_python)
+        if cuda_devices:
+            env.insert("CUDA_VISIBLE_DEVICES", cuda_devices)
+            self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
         if config_path:
             env.insert("HERETIC_CONFIG_FILE", str(config_path.resolve()))
         else:
