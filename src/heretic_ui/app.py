@@ -447,6 +447,11 @@ class MainWindow(QMainWindow):
         self._log_flush_timer.setSingleShot(True)
         self._log_flush_timer.setInterval(400)
         self._log_flush_timer.timeout.connect(self._flush_run_log)
+        self._display_log_buffer: list[str] = []
+        self._display_log_timer = QTimer(self)
+        self._display_log_timer.setSingleShot(True)
+        self._display_log_timer.setInterval(100)
+        self._display_log_timer.timeout.connect(self._flush_display_log)
         self.current_run_dir: Path | None = None
         self.current_metadata: dict[str, Any] = {}
         self.run_profiler: RunProfiler | None = None
@@ -2593,12 +2598,22 @@ class MainWindow(QMainWindow):
         self.run_process.waitForBytesWritten(1000)
 
     def append_run_log(self, text: str) -> None:
-        self.run_log.appendPlainText(text)
-        self.run_log.ensureCursorVisible()
+        # Coalesce bursts of subprocess output to avoid repainting the entire
+        # QTextDocument for every line emitted by the optimizer.
+        self._display_log_buffer.append(text)
+        if not self._display_log_timer.isActive():
+            self._display_log_timer.start()
         if self.active_log_path is not None:
             self._log_buffer.append(text)
             if not self._log_flush_timer.isActive():
                 self._log_flush_timer.start()
+
+    def _flush_display_log(self) -> None:
+        if not self._display_log_buffer:
+            return
+        pending, self._display_log_buffer = self._display_log_buffer, []
+        self.run_log.appendPlainText("\\n".join(pending))
+        self.run_log.ensureCursorVisible()
 
     def _flush_run_log(self) -> None:
         if not self._log_buffer:
@@ -2660,6 +2675,7 @@ class MainWindow(QMainWindow):
                     )
                 except OSError as exc:
                     self.append_run_log(f"Could not update run metadata: {exc}")
+        self._flush_display_log()
         self._flush_run_log()
         self.refresh_history()
 
@@ -2706,6 +2722,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_settings_timer") and self._settings_timer.isActive():
             self._settings_timer.stop()
             self._write_user_settings()
+        self._flush_display_log()
         self._flush_run_log()
         event.accept()
 
