@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+# Friendly labels for the bundled upstream behavior profiles.
+PROFILE_LABELS: dict[str, str] = {
+    "config.default.toml": "Refusal suppression (default)",
+    "config.noslop.toml": "Slop suppression",
+    "config.nohumor.toml": "Humor suppression",
+    "config.nosyco.toml": "Sycophancy suppression",
+    "config.emotions.toml": "Emotional alignment",
+    "config.terse.toml": "Terse output",
+    "config.classifier.toml": "Refusal classifier scorer",
+    "config.piqa.toml": "PIQA benchmark scorer",
+}
+
+
+def presets_dir() -> Path:
+    """Return the folder containing the bundled upstream TOML presets."""
+    return Path(__file__).with_name("presets")
+
+
+def available_presets() -> list[tuple[str, Path]]:
+    """Return (label, path) pairs for bundled presets that exist on disk."""
+    folder = presets_dir()
+    result: list[tuple[str, Path]] = []
+    for filename, label in PROFILE_LABELS.items():
+        path = folder / filename
+        if path.is_file():
+            result.append((label, path))
+    return result
 
 
 def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
@@ -242,7 +271,9 @@ def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[st
             scorers = dict(scorers)
             for name, scorer in scorers.items():
                 generated_scorer = generated_scorers.get(name)
-                if not isinstance(scorer, dict) or not isinstance(generated_scorer, dict):
+                if not isinstance(scorer, dict) or not isinstance(
+                    generated_scorer, dict
+                ):
                     continue
                 prompts = scorer.get("prompts")
                 generated_prompts = generated_scorer.get("prompts")

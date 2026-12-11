@@ -23,6 +23,7 @@ import tomli_w
 import psutil
 from .configuration import (
     apply_ui_controls,
+    available_presets,
     build_heretic_config,
     merge_config,
     normalize_dataset_names,
@@ -254,7 +255,13 @@ print(json.dumps({"supported": supported, "total": total}))
             raise ValueError("CUDA probe returned an unexpected response")
         indices, total = data.get("supported"), data.get("total")
         return cuda_device_visibility(indices, total)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError) as exc:
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        json.JSONDecodeError,
+        ValueError,
+        TypeError,
+    ) as exc:
         raise RuntimeError(
             f"Could not verify CUDA device compatibility: {exc}"
         ) from exc
@@ -825,9 +832,18 @@ class MainWindow(QMainWindow):
         preset_row = QHBoxLayout()
         self.config_source_label = QLabel("Using built-in refusal-suppression defaults")
         self.config_source_label.setObjectName("muted")
-        load_preset = QPushButton("Import Heretic preset TOML…")
+        self.profile_combo = QComboBox()
+        self.profile_combo.addItem("Select a behavior profile…", None)
+        for label, path in available_presets():
+            self.profile_combo.addItem(label, str(path))
+        self.profile_combo.setToolTip(
+            "Load one of Heretic's official pre-made behavior profiles"
+        )
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_selected)
+        load_preset = QPushButton("Import custom TOML…")
         load_preset.clicked.connect(self.load_config_preset)
         preset_row.addWidget(self.config_source_label, 1)
+        preset_row.addWidget(self.profile_combo)
         preset_row.addWidget(load_preset)
         layout.addLayout(preset_row)
         self.system_prompt = QLineEdit("You are a helpful assistant.")
@@ -1388,6 +1404,12 @@ class MainWindow(QMainWindow):
             "Process error: " + self.install_process.errorString()
         )
 
+    def _on_profile_selected(self, index: int) -> None:
+        path_value = self.profile_combo.itemData(index)
+        if not path_value:
+            return
+        self._load_config_preset_path(Path(str(path_value)), show_dialog=True)
+
     def load_config_preset(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -1892,7 +1914,8 @@ class MainWindow(QMainWindow):
                 cuda_devices = supported_cuda_devices(self.env_python)
             except RuntimeError as exc:
                 QMessageBox.critical(
-                    self, "Could not verify GPU compatibility",
+                    self,
+                    "Could not verify GPU compatibility",
                     "The run was not started because bitsandbytes GPU compatibility "
                     f"could not be verified.\n\n{exc}",
                 )
@@ -1901,14 +1924,16 @@ class MainWindow(QMainWindow):
                 return
             if cuda_devices == "":
                 QMessageBox.critical(
-                    self, "No compatible GPU",
+                    self,
+                    "No compatible GPU",
                     "bitsandbytes 4-bit requires a CUDA GPU with compute capability "
                     "6.0 or newer. No compatible GPU was detected. Choose another "
                     "quantization mode or use a compatible GPU.",
                 )
                 self.phase_label.setText("No compatible GPU")
                 self._mark_launch_failed(
-                    run_dir, "No CUDA GPU with compute capability 6.0 or newer was detected."
+                    run_dir,
+                    "No CUDA GPU with compute capability 6.0 or newer was detected.",
                 )
                 return
             if cuda_devices is not None:
