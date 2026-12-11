@@ -2,7 +2,13 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QLabel,
+    QVBoxLayout,
+)
 
 from heretic_ui.app import MainWindow
 
@@ -19,6 +25,24 @@ def test_main_window_builds_all_pages_and_controls():
     assert window.progress.value() == 0
     assert window.config_editor.toPlainText()
     assert window.history_list.count() >= 0
+
+    dialog = QDialog(window)
+    layout = QVBoxLayout(dialog)
+    intro = QLabel("Will verify 2 dataset split(s):")
+    progress = QLabel("Loading…")
+    layout.addWidget(intro)
+    layout.addWidget(progress)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+    buttons.button(QDialogButtonBox.StandardButton.Close).setEnabled(False)
+    layout.addWidget(buttons)
+
+    window._on_verification_finished(
+        dialog, buttons, progress,
+        [("dataset/a", True, "OK"), ("dataset/b", False, "Not found")],
+    )
+    assert intro.text() == "Will verify 2 dataset split(s):"
+    assert "1/2 succeeded" in progress.text()
+    assert buttons.button(QDialogButtonBox.StandardButton.Close).isEnabled()
 
     window.close()
     app.processEvents()
