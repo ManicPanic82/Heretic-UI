@@ -89,6 +89,24 @@ def cuda_device_visibility(supported: list[int], total: int) -> str | None:
     return ",".join(str(index) for index in indices)
 
 
+def remap_max_memory_for_cuda_visibility(
+    max_memory: dict[str, str], visibility: str | None
+) -> dict[str, str]:
+    """Remap Accelerate GPU memory keys after CUDA_VISIBLE_DEVICES renumbers GPUs."""
+    if visibility is None:
+        return dict(max_memory)
+    visible = [int(index) for index in visibility.split(",") if index.strip()]
+    remapped: dict[str, str] = {}
+    for key, value in max_memory.items():
+        if str(key).isdigit():
+            physical_index = int(key)
+            if physical_index in visible:
+                remapped[str(visible.index(physical_index))] = value
+        else:
+            remapped[key] = value
+    return remapped
+
+
 def is_supported_torch(version: str | None) -> bool:
     """Heretic's documented minimum is PyTorch 2.6."""
     if not version:
