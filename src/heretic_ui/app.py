@@ -2691,9 +2691,19 @@ class MainWindow(QMainWindow):
                 )
                 if self.run_profiler is not None:
                     report = self.run_profiler.finish()
-                    self.current_metadata["performance"] = report
+                    report_name = (
+                        "performance-export.json"
+                        if self.active_process_kind == "export"
+                        else "performance.json"
+                    )
+                    metadata_key = (
+                        "export_performance"
+                        if self.active_process_kind == "export"
+                        else "performance"
+                    )
+                    self.current_metadata[metadata_key] = report
                     try:
-                        (self.current_run_dir / "performance.json").write_text(
+                        (self.current_run_dir / report_name).write_text(
                             json.dumps(report, indent=2), encoding="utf-8"
                         )
                     except OSError as exc:
