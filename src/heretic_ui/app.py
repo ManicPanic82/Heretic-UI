@@ -2614,7 +2614,7 @@ class MainWindow(QMainWindow):
         if not self._display_log_buffer:
             return
         pending, self._display_log_buffer = self._display_log_buffer, []
-        self.run_log.appendPlainText("\\n".join(pending))
+        self.run_log.appendPlainText("\n".join(pending))
         self.run_log.ensureCursorVisible()
 
     def _flush_run_log(self) -> None:
