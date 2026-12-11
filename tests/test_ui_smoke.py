@@ -25,6 +25,9 @@ def test_main_window_builds_all_pages_and_controls():
     assert window.progress.value() == 0
     assert window.config_editor.toPlainText()
     assert window.history_list.count() >= 0
+    window.fast_eval.setChecked(True)
+    assert window._run_values()["fast_eval"] is True
+    window.fast_eval.setChecked(False)
 
     dialog = QDialog(window)
     layout = QVBoxLayout(dialog)
