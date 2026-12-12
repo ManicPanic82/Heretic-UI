@@ -1,4 +1,5 @@
 """Small runtime helpers shared by the Heretic UI and its tests."""
+
 from __future__ import annotations
 
 import json
@@ -12,11 +13,57 @@ def is_heretic_v2(version: str | None) -> bool:
     return bool(version and re.match(r"^2\.", version.strip()))
 
 
+def clean_slug(value: str) -> str:
+    """Return a filesystem-safe name fragment for run and export folders."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-._")
+    return (slug or "heretic-model")[:70]
+
+
+def export_model_name(model: str, chosen: str = "") -> str:
+    """Name an exported model: the user's choice, else ``<model>-Heretic``."""
+    if chosen.strip():
+        return clean_slug(chosen)
+    label = Path(model).name or model
+    return clean_slug(f"{label}-Heretic")
+
+
+def rename_exported_model(folder: Path, name: str) -> list[str]:
+    """Write the chosen name into an exported model's config files.
+
+    Only cosmetic name fields are changed. Architecture, weights, tokenizer
+    data and adapter base-model references are left untouched. Returns the
+    names of the files that were updated.
+    """
+    updated: list[str] = []
+    fields = {
+        "config.json": "_name_or_path",
+        "tokenizer_config.json": "name_or_path",
+    }
+    for filename, key in fields.items():
+        path = folder / filename
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        data[key] = name
+        try:
+            path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            continue
+        updated.append(filename)
+    return updated
+
+
 def heretic_checkpoint_path(run_dir: Path, model_id: str) -> Path:
     """Match Heretic's checkpoint filename normalization in main.py."""
     slug = "".join(
-        char if (char.isalnum() or char in ("_", "-")) else "--"
-        for char in model_id
+        char if (char.isalnum() or char in ("_", "-")) else "--" for char in model_id
     )
     return run_dir / "checkpoints" / f"{slug}.jsonl"
 
@@ -37,7 +84,8 @@ def discover_runs(workspace: Path) -> list[Path]:
     if not workspace.is_dir():
         return []
     records = [
-        folder for folder in workspace.iterdir()
+        folder
+        for folder in workspace.iterdir()
         if folder.is_dir() and (folder / "heretic-ui-run.json").is_file()
     ]
     return sorted(records, key=lambda folder: folder.stat().st_mtime, reverse=True)
@@ -77,8 +125,7 @@ def cuda_device_visibility(supported: list[int], total: int) -> str | None:
     if not isinstance(total, int) or total < 0:
         raise ValueError("total must be a non-negative integer")
     if not isinstance(supported, list) or any(
-        not isinstance(index, int) or index < 0 or index >= total
-        for index in supported
+        not isinstance(index, int) or index < 0 or index >= total for index in supported
     ):
         raise ValueError("supported device indices must be within the detected range")
     indices = sorted(set(supported))

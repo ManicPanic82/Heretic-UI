@@ -1,12 +1,16 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from heretic_ui.runtime import (
+    clean_slug,
     discover_runs,
+    export_model_name,
     heretic_checkpoint_path,
     is_heretic_v2,
     load_run_metadata,
+    rename_exported_model,
     validate_config_shape,
 )
 
@@ -26,7 +30,9 @@ def test_max_memory_keys_follow_cuda_visible_device_renumbering():
 
     source = {"1": "3GiB", "2": "4GiB", "cpu": "16GiB"}
     assert remap_max_memory_for_cuda_visibility(source, "1,2") == {
-        "0": "3GiB", "1": "4GiB", "cpu": "16GiB"
+        "0": "3GiB",
+        "1": "4GiB",
+        "cpu": "16GiB",
     }
     assert remap_max_memory_for_cuda_visibility(source, None) == source
 
@@ -67,7 +73,9 @@ def test_discover_runs_returns_newest_first(tmp_path: Path):
 
 
 def test_load_run_metadata_requires_a_valid_model(tmp_path: Path):
-    (tmp_path / "heretic-ui-run.json").write_text('{"model":"Qwen/Model"}', encoding="utf-8")
+    (tmp_path / "heretic-ui-run.json").write_text(
+        '{"model":"Qwen/Model"}', encoding="utf-8"
+    )
 
     assert load_run_metadata(tmp_path)["model"] == "Qwen/Model"
 
@@ -83,12 +91,64 @@ def test_detects_common_heretic_v1_config_shape():
 
 
 def test_detects_unsupported_multi_modifier_and_invalid_trial_count():
-    issues = validate_config_shape({
-        "modifiers": [{"plugin": "a"}, {"plugin": "b"}],
-        "n_trials": 0,
-        "quantization": "int8",
-    })
+    issues = validate_config_shape(
+        {
+            "modifiers": [{"plugin": "a"}, {"plugin": "b"}],
+            "n_trials": 0,
+            "quantization": "int8",
+        }
+    )
 
     assert any("exactly one modifier" in issue for issue in issues)
     assert any("n_trials" in issue for issue in issues)
     assert any("quantization" in issue for issue in issues)
+
+
+def test_clean_slug_makes_safe_folder_names():
+    assert clean_slug("Qwen/Qwen3.5-4B") == "Qwen-Qwen3.5-4B"
+    assert clean_slug("  bad : name *?  ") == "bad-name"
+    assert clean_slug("") == "heretic-model"
+    assert len(clean_slug("x" * 200)) == 70
+
+
+def test_export_model_name_defaults_to_heretic_suffix():
+    assert export_model_name("Qwen/Qwen3.5-4B") == "Qwen3.5-4B-Heretic"
+    assert export_model_name(r"D:\models\my-model") == "my-model-Heretic"
+    assert export_model_name("Qwen/Qwen3.5-4B", "  My Uncensored Model ") == (
+        "My-Uncensored-Model"
+    )
+
+
+def test_rename_exported_model_updates_only_name_fields(tmp_path: Path):
+    (tmp_path / "config.json").write_text(
+        '{"_name_or_path": "Qwen/Qwen3.5-4B", "architectures": ["Qwen3ForCausalLM"]}',
+        encoding="utf-8",
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"name_or_path": "Qwen/Qwen3.5-4B", "model_max_length": 32768}',
+        encoding="utf-8",
+    )
+    (tmp_path / "adapter_config.json").write_text(
+        '{"base_model_name_or_path": "Qwen/Qwen3.5-4B"}', encoding="utf-8"
+    )
+
+    updated = rename_exported_model(tmp_path, "Qwen3.5-4B-Heretic")
+
+    assert updated == ["config.json", "tokenizer_config.json"]
+    config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert config["_name_or_path"] == "Qwen3.5-4B-Heretic"
+    assert config["architectures"] == ["Qwen3ForCausalLM"]
+    tokenizer = json.loads(
+        (tmp_path / "tokenizer_config.json").read_text(encoding="utf-8")
+    )
+    assert tokenizer["name_or_path"] == "Qwen3.5-4B-Heretic"
+    assert tokenizer["model_max_length"] == 32768
+    adapter = json.loads((tmp_path / "adapter_config.json").read_text(encoding="utf-8"))
+    assert adapter["base_model_name_or_path"] == "Qwen/Qwen3.5-4B"
+
+
+def test_rename_exported_model_ignores_missing_and_malformed_files(tmp_path: Path):
+    (tmp_path / "config.json").write_text("not json", encoding="utf-8")
+
+    assert rename_exported_model(tmp_path, "name") == []
+    assert rename_exported_model(tmp_path / "missing", "name") == []

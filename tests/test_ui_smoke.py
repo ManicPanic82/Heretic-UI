@@ -20,8 +20,8 @@ def test_main_window_builds_all_pages_and_controls():
 
     window = MainWindow()
 
-    assert window.nav.count() == 7
-    assert window.pages.count() == 7
+    assert window.nav.count() == 9
+    assert window.pages.count() == 9
     assert window.progress.value() == 0
     assert window.config_editor.toPlainText()
     assert window.history_list.count() >= 0
@@ -57,7 +57,9 @@ def test_main_window_builds_all_pages_and_controls():
     layout.addWidget(buttons)
 
     window._on_verification_finished(
-        dialog, buttons, progress,
+        dialog,
+        buttons,
+        progress,
         [("dataset/a", True, "OK"), ("dataset/b", False, "Not found")],
     )
     assert intro.text() == "Will verify 2 dataset split(s):"
