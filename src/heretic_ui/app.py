@@ -27,6 +27,7 @@ from .configuration import (
     build_heretic_config,
     merge_config,
     normalize_dataset_names,
+    resolve_plugin_references,
     validate_config_shape,
 )
 from .chat import (
@@ -1856,7 +1857,7 @@ class MainWindow(QMainWindow):
         # Rewrite legacy mlabonne/* dataset IDs to the maintained heretic-org equivalents.
         normalized = normalize_dataset_names(loaded)
         renames = loaded != normalized
-        loaded = normalized
+        loaded = resolve_plugin_references(normalized)
         issues = validate_config_shape(loaded)
         if issues:
             QMessageBox.warning(
