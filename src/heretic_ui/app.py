@@ -44,12 +44,12 @@ from .runtime import (
     clean_slug,
     discover_runs,
     export_model_name,
+    filter_cuda_visibility,
     heretic_checkpoint_path,
     is_heretic_v2,
+    launch_config_with_remapped_memory,
     load_run_metadata,
     is_supported_torch,
-    cuda_device_visibility,
-    remap_max_memory_for_cuda_visibility,
     rename_exported_model,
 )
 
@@ -267,7 +267,11 @@ print(json.dumps({"supported": supported, "total": total}))
         if not isinstance(data, dict):
             raise ValueError("CUDA probe returned an unexpected response")
         indices, total = data.get("supported"), data.get("total")
-        return cuda_device_visibility(indices, total)
+        if not isinstance(indices, list) or not isinstance(total, int):
+            raise ValueError("CUDA probe returned an unexpected response")
+        return filter_cuda_visibility(
+            os.environ.get("CUDA_VISIBLE_DEVICES"), indices, total
+        )
     except (
         OSError,
         subprocess.SubprocessError,
@@ -2225,6 +2229,15 @@ class MainWindow(QMainWindow):
         )
         if not manifest:
             return
+        quantization = None
+        try:
+            manifest_data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest_data = None
+        if isinstance(manifest_data, dict):
+            manifest_settings = manifest_data.get("settings")
+            if isinstance(manifest_settings, dict):
+                quantization = manifest_settings.get("quantization")
         info = self._check_heretic_environment()
         if not info:
             return
@@ -2236,6 +2249,7 @@ class MainWindow(QMainWindow):
             "model": f"reproduction: {Path(manifest).name}",
             "mode": "reproduce",
             "manifest": manifest,
+            "quantization": quantization,
             "status": "running",
             "created_at": datetime.now().astimezone().isoformat(),
         }
@@ -2249,6 +2263,7 @@ class MainWindow(QMainWindow):
             config_path=None,
             info=info,
             process_kind="reproduce",
+            extra_settings=({"quantization": quantization} if quantization else None),
         )
 
     def collect_reproducibles(self) -> None:
@@ -2349,6 +2364,7 @@ class MainWindow(QMainWindow):
         config_path: Path | None,
         info: dict[str, Any],
         process_kind: str,
+        extra_settings: dict[str, Any] | None = None,
     ) -> None:
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
@@ -2384,6 +2400,8 @@ class MainWindow(QMainWindow):
                 self.phase_label.setText("Configuration error")
                 self._mark_launch_failed(run_dir, str(exc))
                 return
+        if extra_settings:
+            launch_config.update(extra_settings)
         if launch_config.get("quantization") == "bnb_4bit":
             try:
                 cuda_devices = supported_cuda_devices(self.env_python)
@@ -2414,15 +2432,18 @@ class MainWindow(QMainWindow):
             if cuda_devices is not None:
                 env.insert("CUDA_VISIBLE_DEVICES", cuda_devices)
                 self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
-                max_memory = launch_config.get("max_memory")
-                if isinstance(max_memory, dict):
-                    launch_config["max_memory"] = remap_max_memory_for_cuda_visibility(
-                        max_memory, cuda_devices
+                if isinstance(launch_config.get("max_memory"), dict):
+                    effective_config = launch_config_with_remapped_memory(
+                        launch_config, cuda_devices
                     )
-                    config_path.write_text(
-                        tomli_w.dumps(launch_config), encoding="utf-8"
+                    launch_config_path = config_path.with_name("config.launch.toml")
+                    launch_config_path.write_text(
+                        tomli_w.dumps(effective_config), encoding="utf-8"
                     )
-                    self.current_metadata["config"] = launch_config
+                    config_path = launch_config_path
+                    self.current_metadata["launch_max_memory"] = effective_config[
+                        "max_memory"
+                    ]
                     metadata_path = run_dir / "heretic-ui-run.json"
                     if metadata_path.is_file():
                         metadata_path.write_text(

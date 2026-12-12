@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -260,6 +261,44 @@ UI_CONTROL_KEYS: tuple[str, ...] = (
 )
 
 
+_SPLIT_RE = re.compile(r"^(?P<name>[^\[\]]+?)(?:\[(?P<start>\d*):(?P<stop>\d*)\])?$")
+
+
+def split_prompt_count(split: str) -> int:
+    """Number of prompts requested by a generated split such as ``test[:30]``."""
+    match = re.search(r":(\d+)\]?$", split.strip())
+    return int(match.group(1)) if match else 0
+
+
+def limit_split(split: str, count: int) -> str:
+    """Keep a dataset split but cap it to at most ``count`` examples.
+
+    An imported preset might use ``validation[:500]``. Fast evaluation should
+    evaluate fewer examples from the same split instead of switching to a
+    different dataset or split. Unparseable and combined splits are unchanged.
+    """
+    if count <= 0 or not split.strip():
+        return split
+    match = _SPLIT_RE.match(split.strip())
+    if not match:
+        return split
+    name = match.group("name").strip()
+    if "+" in name:
+        return split
+    start_text = match.group("start")
+    stop_text = match.group("stop")
+    if start_text is None and stop_text is None:
+        return f"{name}[:{count}]"
+    start = int(start_text) if start_text else 0
+    stop = int(stop_text) if stop_text else None
+    capped = start + count
+    if stop is not None:
+        capped = min(capped, stop)
+    if start == 0:
+        return f"{name}[:{capped}]"
+    return f"{name}[{start}:{capped}]"
+
+
 def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
     """Overlay the current basic UI values on a (possibly preset-derived) config.
 
@@ -282,7 +321,10 @@ def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[st
         generated_batch = generated.get("batch_size_test_prompts")
         if isinstance(batch, dict) and isinstance(generated_batch, dict):
             batch = dict(batch)
-            batch["split"] = generated_batch["split"]
+            batch["split"] = limit_split(
+                str(batch.get("split") or generated_batch["split"]),
+                split_prompt_count(generated_batch["split"]),
+            )
             result["batch_size_test_prompts"] = batch
 
         prefixes = result.get("response_prefix_test_prompts")
@@ -292,7 +334,10 @@ def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[st
             for index, item in enumerate(prefixes):
                 if isinstance(item, dict) and index < len(generated_prefixes):
                     item = dict(item)
-                    item["split"] = generated_prefixes[index]["split"]
+                    item["split"] = limit_split(
+                        str(item.get("split") or generated_prefixes[index]["split"]),
+                        split_prompt_count(generated_prefixes[index]["split"]),
+                    )
                 updated.append(item)
             result["response_prefix_test_prompts"] = updated
 
@@ -311,7 +356,10 @@ def apply_ui_controls(config: dict[str, Any], values: dict[str, Any]) -> dict[st
                 if isinstance(prompts, dict) and isinstance(generated_prompts, dict):
                     scorer = dict(scorer)
                     prompts = dict(prompts)
-                    prompts["split"] = generated_prompts["split"]
+                    prompts["split"] = limit_split(
+                        str(prompts.get("split") or generated_prompts["split"]),
+                        split_prompt_count(generated_prompts["split"]),
+                    )
                     scorer["prompts"] = prompts
                     scorers[name] = scorer
             result["scorer"] = scorers

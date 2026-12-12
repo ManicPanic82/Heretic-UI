@@ -154,6 +154,49 @@ def remap_max_memory_for_cuda_visibility(
     return remapped
 
 
+def filter_cuda_visibility(
+    inherited: str | None, supported: list[int], total: int
+) -> str | None:
+    """Combine a probe of visible GPUs with an inherited CUDA_VISIBLE_DEVICES.
+
+    ``supported`` holds logical indices as seen through ``inherited``, so the
+    inherited mask's own tokens are filtered rather than replaced. Returning
+    None means leave the environment untouched; "" hides every GPU.
+    """
+    if inherited is None or not inherited.strip():
+        return cuda_device_visibility(supported, total)
+    tokens = [token.strip() for token in inherited.split(",") if token.strip()]
+    if total != len(tokens):
+        # Torch did not see exactly the mask's entries (invalid or MIG
+        # entries), so keep the user's mask instead of risking a different
+        # physical GPU being selected.
+        return inherited
+    supported_set = set(supported)
+    kept = [token for index, token in enumerate(tokens) if index in supported_set]
+    if not kept:
+        return ""
+    if len(kept) == len(tokens):
+        return inherited
+    return ",".join(kept)
+
+
+def launch_config_with_remapped_memory(
+    config: dict[str, Any], visibility: str | None
+) -> dict[str, Any]:
+    """Return a launch copy of ``config`` with max_memory remapped.
+
+    The input is never mutated: the persisted run configuration keeps the
+    user's original device keys, so a resumed run is not remapped twice.
+    """
+    result = dict(config)
+    max_memory = result.get("max_memory")
+    if isinstance(max_memory, dict):
+        result["max_memory"] = remap_max_memory_for_cuda_visibility(
+            max_memory, visibility
+        )
+    return result
+
+
 def is_supported_torch(version: str | None) -> bool:
     """Heretic's documented minimum is PyTorch 2.6."""
     if not version:

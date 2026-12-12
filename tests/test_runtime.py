@@ -152,3 +152,28 @@ def test_rename_exported_model_ignores_missing_and_malformed_files(tmp_path: Pat
 
     assert rename_exported_model(tmp_path, "name") == []
     assert rename_exported_model(tmp_path / "missing", "name") == []
+
+
+def test_filter_cuda_visibility_keeps_inherited_mask_tokens():
+    from heretic_ui.runtime import filter_cuda_visibility
+
+    assert filter_cuda_visibility(None, [0, 1], 2) is None
+    assert filter_cuda_visibility(None, [0], 2) == "0"
+    assert filter_cuda_visibility(None, [], 2) == ""
+    assert filter_cuda_visibility("2,3", [0, 1], 2) == "2,3"
+    assert filter_cuda_visibility("2,3", [1], 2) == "3"
+    assert filter_cuda_visibility("2,3", [], 2) == ""
+    assert filter_cuda_visibility("GPU-a,GPU-b", [0], 2) == "GPU-a"
+    # A probe that disagrees with the mask is not trusted.
+    assert filter_cuda_visibility("2,3", [0], 1) == "2,3"
+
+
+def test_launch_config_remap_never_mutates_the_persisted_config():
+    from heretic_ui.runtime import launch_config_with_remapped_memory
+
+    source = {"max_memory": {"1": "3GiB", "2": "4GiB", "cpu": "16GiB"}}
+    first = launch_config_with_remapped_memory(source, "1,2")
+    assert first["max_memory"] == {"0": "3GiB", "1": "4GiB", "cpu": "16GiB"}
+    assert source["max_memory"] == {"1": "3GiB", "2": "4GiB", "cpu": "16GiB"}
+    assert launch_config_with_remapped_memory(source, "1,2") == first
+    assert launch_config_with_remapped_memory({"n_trials": 1}, "0") == {"n_trials": 1}
