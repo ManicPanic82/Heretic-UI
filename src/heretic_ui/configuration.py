@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +35,51 @@ def available_presets() -> list[tuple[str, Path]]:
     return result
 
 
+def optimised_ara_plugin() -> str:
+    """Return the plugin reference for the Optimised ARA external plugin.
+
+    Heretic references external plugins as ``path/to/plugin.py:ClassName``.
+    The absolute path of ``ara_optimized.py`` is preferred so the reference
+    works regardless of the process working directory; if the file cannot be
+    located (for example in a packaged build), the bare relative reference is
+    used instead.
+    """
+    project_root = Path(__file__).resolve().parents[2]
+    plugin_file = project_root / "ara_optimized.py"
+    if plugin_file.is_file():
+        return f"{plugin_file}:OptimisedARA"
+    return "ara_optimized.py:OptimisedARA"
+
+
 def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
     """Create a conservative Heretic 2.x config using documented settings."""
     modifier_name = values["modifier"]
+    if modifier_name == "OptimisedARA":
+        modifier_plugin = optimised_ara_plugin()
+    else:
+        modifier_plugin = (
+            f"heretic.modifiers."
+            f"{'ara' if modifier_name == 'ARA' else 'abliteration'}.{modifier_name}"
+        )
+    ara_modifier = {
+        "preserve_row_magnitudes": True,
+        "lora_rank": 50,
+        "n_optimization_steps": 5,
+        "learning_rate": 1.0,
+        "max_iter": 20,
+        "history_size": 10,
+        "print_loss": False,
+        "good_prompts": {
+            "dataset": "heretic-org/harmless_alpaca",
+            "split": "train[:400]",
+            "column": "text",
+        },
+        "bad_prompts": {
+            "dataset": "heretic-org/harmful_behaviors",
+            "split": "train[:400]",
+            "column": "text",
+        },
+    }
     fast_eval = bool(values.get("fast_eval"))
     eval_prompts = "test[:30]" if fast_eval else "test[:100]"
     prefix_prompts = "train[:30]" if fast_eval else "train[:100]"
@@ -66,11 +109,7 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
                 "optimization": "minimize",
             },
         ],
-        "modifiers": [
-            {
-                "plugin": f"heretic.modifiers.{'ara' if modifier_name == 'ARA' else 'abliteration'}.{modifier_name}"
-            }
-        ],
+        "modifiers": [{"plugin": modifier_plugin}],
         "n_trials": values["n_trials"],
         "n_startup_trials": values["n_startup_trials"],
         "study_checkpoint_dir": "checkpoints",
@@ -149,24 +188,16 @@ def build_heretic_config(values: dict[str, Any]) -> dict[str, Any]:
             },
         },
         "modifier": {
-            "ARA": {
-                "preserve_row_magnitudes": True,
-                "lora_rank": 50,
-                "n_optimization_steps": 5,
-                "learning_rate": 1.0,
-                "max_iter": 20,
-                "history_size": 10,
-                "print_loss": False,
-                "good_prompts": {
-                    "dataset": "heretic-org/harmless_alpaca",
-                    "split": "train[:400]",
-                    "column": "text",
-                },
-                "bad_prompts": {
-                    "dataset": "heretic-org/harmful_behaviors",
-                    "split": "train[:400]",
-                    "column": "text",
-                },
+            "ARA": deepcopy(ara_modifier),
+            # The Optimised ARA plugin implements the same ARA objective with
+            # cached-norm KNN, optional chunking and profiling. The built-in
+            # heretic.modifiers.ara.ARA remains available as an alternative.
+            "OptimisedARA": {
+                **deepcopy(ara_modifier),
+                "knn_mode": "optimised",
+                "profile_knn": False,
+                "profile_lbfgs": False,
+                "profile_memory": False,
             },
             "Abliteration": {
                 "orthogonalize_direction": True,

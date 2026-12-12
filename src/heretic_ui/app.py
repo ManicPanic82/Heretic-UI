@@ -338,7 +338,7 @@ class PromptDialog(QDialog):
 
     def __init__(self, event: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.event = event
+        self.prompt_event = event
         self.response: dict[str, Any] = {"cancel": True}
         kind = event.get("kind", "text")
         self.setWindowTitle("Heretic")
@@ -399,7 +399,7 @@ class PromptDialog(QDialog):
 
     def _browse_path(self) -> None:
         current = self.text_input.text().strip()
-        if self.event.get("only_directories"):
+        if self.prompt_event.get("only_directories"):
             value = QFileDialog.getExistingDirectory(self, "Choose folder", current)
         else:
             value, _ = QFileDialog.getSaveFileName(self, "Choose path", current)
@@ -407,7 +407,7 @@ class PromptDialog(QDialog):
             self.text_input.setText(value)
 
     def _accept(self) -> None:
-        kind = self.event.get("kind")
+        kind = self.prompt_event.get("kind")
         if kind == "select":
             row = self.list_widget.currentRow()
             if row < 0:
@@ -792,10 +792,13 @@ class MainWindow(QMainWindow):
 
         self.modifier = QComboBox()
         self.modifier.addItem("ARA (default)", "ARA")
+        self.modifier.addItem("Optimised ARA (optimised KNN)", "OptimisedARA")
         self.modifier.addItem("Directional abliteration", "Abliteration")
         self.modifier.setToolTip(
-            "ARA: adaptive refusal-direction removal. Directional abliteration: "
-            "classic refusal-direction projection."
+            "ARA: adaptive refusal-direction removal. Optimised ARA: same "
+            "objective with cached-norm KNN, optional VRAM chunking and "
+            "profiling. Directional abliteration: classic refusal-direction "
+            "projection."
         )
         form.addRow("Modifier", self.modifier)
 
@@ -854,9 +857,15 @@ class MainWindow(QMainWindow):
 
         self.speed_profile_combo = QComboBox()
         self.speed_profile_combo.addItem("Manual (keep current settings)", None)
-        self.speed_profile_combo.addItem("Quick experiment · 10 trials · fast evaluation", "quick")
-        self.speed_profile_combo.addItem("Balanced · 50 trials · fast evaluation", "balanced")
-        self.speed_profile_combo.addItem("Quality · 100 trials · full evaluation", "quality")
+        self.speed_profile_combo.addItem(
+            "Quick experiment · 10 trials · fast evaluation", "quick"
+        )
+        self.speed_profile_combo.addItem(
+            "Balanced · 50 trials · fast evaluation", "balanced"
+        )
+        self.speed_profile_combo.addItem(
+            "Quality · 100 trials · full evaluation", "quality"
+        )
         self.speed_profile_combo.setToolTip(
             "Applies trial count, startup trial count and evaluation size only. "
             "You can edit every setting afterwards; this does not change dtype, batch size or GPU selection."
