@@ -34,7 +34,13 @@ def test_main_window_builds_all_pages_and_controls():
     window.config_editor_manual = True
     window.speed_profile_combo.setCurrentIndex(1)
     assert window.config_editor_manual is True
-    assert 'custom_top_level = "preserved"' in window.config_editor.toPlainText()
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+
+    rewritten = tomllib.loads(window.config_editor.toPlainText())
+    assert rewritten["custom_top_level"] == "preserved"
     assert window.trials.value() == 10
     assert window.startup_trials.value() == 5
     assert window.fast_eval.isChecked() is True
