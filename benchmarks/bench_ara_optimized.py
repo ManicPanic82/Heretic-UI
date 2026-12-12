@@ -27,6 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from ara_optimized import (  # noqa: E402
+    _REFERENCE_NORM_CACHE,
     Parameters,
     ara_loss_optimised,
     mean_distances_to_knn_optimised,
@@ -205,6 +206,127 @@ def benchmark_closure(device: torch.device) -> dict:
     return {"closure_s": t, "peak_vram": vram}
 
 
+def benchmark_exact_knn_algorithms(device: torch.device) -> list[dict]:
+    """Compare exact k-NN algorithms and verify identical neighbour selection."""
+    print(f"\n== Exact KNN algorithm comparison ({device}) ==")
+    print(
+        f"{'shape (N x M x D)':>22} {'k':>3} {'cdist ms':>10} "
+        f"{'matmul ms':>10} {'stream ms':>10} {'value diff':>11} {'index match':>12}"
+    )
+    rows = []
+    for n, m, d, k in [
+        (256, 256, 256, 10),
+        (512, 512, 512, 15),
+        (1024, 1024, 1024, 15),
+    ]:
+        torch.manual_seed(SEED)
+        a = torch.randn(n, d, device=device)
+        b = torch.randn(m, d, device=device)
+
+        dist_ref = torch.cdist(a, b)
+        ref_values, ref_indices = torch.topk(dist_ref, k, dim=1, largest=False)
+        del dist_ref
+
+        dist_sq = (
+            torch.einsum("ij,ij->i", a, a).unsqueeze(1)
+            + torch.einsum("ij,ij->i", b, b).unsqueeze(0)
+            - 2.0 * (a @ b.T)
+        )
+        matmul_values, matmul_indices = torch.topk(
+            torch.clamp_min(dist_sq, 0.0).sqrt(), k, dim=1, largest=False
+        )
+        value_diff = (matmul_values - ref_values).abs().max().item()
+        index_match = (matmul_indices == ref_indices).float().mean().item()
+        del dist_sq, matmul_values, matmul_indices
+
+        t_cdist = time_call(
+            lambda: torch.topk(torch.cdist(a, b), k, dim=1, largest=False).values.mean(
+                dim=1
+            )
+        )
+        t_matmul = time_call(lambda: mean_distances_to_knn_optimised(a, b, k))
+        t_stream = time_call(
+            lambda: mean_distances_to_knn_optimised(a, b, k, chunk_size=64)
+        )
+
+        print(
+            f"{f'{n} x {m} x {d}':>22} {k:>3} {t_cdist * 1e3:>10.3f} "
+            f"{t_matmul * 1e3:>10.3f} {t_stream * 1e3:>10.3f} "
+            f"{value_diff:>11.2e} {index_match:>11.1%}"
+        )
+        rows.append(
+            {
+                "n": n,
+                "m": m,
+                "d": d,
+                "k": k,
+                "cdist_s": t_cdist,
+                "matmul_s": t_matmul,
+                "streamed_s": t_stream,
+                "value_diff": value_diff,
+                "index_match": index_match,
+            }
+        )
+    return rows
+
+
+def benchmark_reference_cache(device: torch.device) -> dict:
+    """Show the benefit of caching invariant KNN reference norms."""
+    print(f"\n== Reference-norm cache ({device}) ==")
+    torch.manual_seed(SEED)
+    a = torch.randn(256, 512, device=device)
+    b = torch.randn(1024, 512, device=device)
+    k = 10
+
+    def cold() -> torch.Tensor:
+        _REFERENCE_NORM_CACHE.clear()
+        return mean_distances_to_knn_optimised(a, b, k)
+
+    t_cold = time_call(cold)
+    t_warm = time_call(lambda: mean_distances_to_knn_optimised(a, b, k))
+    print(f"cold (reference norms recomputed): {t_cold * 1e3:.3f} ms")
+    print(
+        f"warm (reference norms cached):     {t_warm * 1e3:.3f} ms "
+        f"({t_cold / t_warm:.2f}x)"
+    )
+    return {"cold_s": t_cold, "warm_s": t_warm}
+
+
+def benchmark_batch_memory(device: torch.device) -> list[dict]:
+    """Measure peak VRAM and time for growing batches and chunk sizes."""
+    print(f"\n== Batch/VRAM scaling ({device}) ==")
+    if device.type != "cuda":
+        print("skipped: memory experiments require CUDA")
+        return []
+    print(f"{'N':>6} {'chunk':>6} {'ms':>10} {'peak VRAM MB':>13}")
+    rows = []
+    m, d, k = 1024, 512, 10
+    torch.manual_seed(SEED)
+    b = torch.randn(m, d, device=device)
+    for n in (256, 512, 1024, 2048):
+        a = torch.randn(n, d, device=device)
+        for chunk in (None, 256, 64):
+            t = time_call(
+                lambda: mean_distances_to_knn_optimised(a, b, k, chunk_size=chunk)
+            )
+            vram = peak_vram_bytes(
+                lambda: mean_distances_to_knn_optimised(a, b, k, chunk_size=chunk)
+            )
+            rows.append(
+                {
+                    "n": n,
+                    "chunk_size": chunk,
+                    "seconds": t,
+                    "peak_vram": vram,
+                }
+            )
+            print(
+                f"{n:>6} {str(chunk or 'none'):>6} {t * 1e3:>10.3f} "
+                f"{(vram or 0) / 1e6:>13.1f}"
+            )
+    return rows
+
+
 def main() -> int:
     print("Optimised ARA microbenchmarks")
     print(f"torch {torch.__version__} | CUDA available: {torch.cuda.is_available()}")
@@ -226,6 +348,10 @@ def main() -> int:
             max_rel = max(max_rel, row["max_rel_diff"])
         for row in benchmark_chunking(device):
             max_diff = max(max_diff, row["max_abs_diff"])
+        for row in benchmark_exact_knn_algorithms(device):
+            max_diff = max(max_diff, row["value_diff"])
+        benchmark_reference_cache(device)
+        benchmark_batch_memory(device)
         benchmark_closure(device)
 
     abs_tolerance = 2e-5

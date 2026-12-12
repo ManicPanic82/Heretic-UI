@@ -5,9 +5,13 @@ It implements the same Arbitrary-Rank Ablation (ARA) objective as the built-in
 `heretic.modifiers.ara.ARA`, with these optimisations:
 
 1. KNN distance calculation using cached row norms and matrix multiplication
-   instead of `torch.cdist()`.
+   instead of `torch.cdist()`. Reference-matrix norms are cached across LBFGS
+   iterations, squared norms are computed directly (no `sqrt` followed by
+   `** 2`), and the chunked path streams chunks through a running top-k so the
+   full `(N, M)` distance matrix is never allocated.
 2. Optional chunked computation for GPUs with limited VRAM.
-3. Optional LBFGS/KNN/VRAM profiling.
+3. Optional LBFGS/KNN/VRAM profiling, including separate forward-objective and
+   backward timings per closure, isolated per module.
 4. GPU memory tracking (allocated, reserved, peak).
 
 The built-in ARA remains available as an alternative selection. Nothing in the
@@ -124,19 +128,28 @@ Environment: NVIDIA GeForce GTX 1660 (6.44 GB), torch 2.14.1+cu126, seeded
 synthetic tensors (seed 1234), median of 20 repetitions after 3 warm-ups, on CPU
 and CUDA. The GTX 980 (4 GB) was not available on this machine.
 
-CUDA, 1024x1024x1024, k=15: `torch.cdist()` 1.542 ms vs optimised 1.436 ms
-(~1.07x). Chunking the dot product saved 4.2 MB (chunk 256), 5.5 MB (128) and
-6.1 MB (64) of peak VRAM, at some cost in execution time. The ARA closure
-(loss forward + backward) took 3.441 ms on CUDA and 10.749 ms on CPU.
+CUDA results from the latest run:
+
+- KNN, 1024x1024x1024, k=15: `torch.cdist()` 1.569 ms vs optimised 1.534 ms
+  (~1.02x); at 256x256x256 the optimised version is 1.45x faster.
+- Chunking, 1024x1024x1024: unchunked 1.462 ms; chunk 256 saves 11.4 MB,
+  chunk 128 saves 14.1 MB and chunk 64 saves 15.4 MB of peak VRAM.
+- Exact-KNN comparison: 100% nearest-neighbour index agreement with
+  `torch.cdist()` at every tested shape; maximum value difference 7.63e-06.
+- Reference-norm cache (N=256, M=1024, D=512, k=10): 0.527 ms cold vs
+  0.442 ms warm (1.19x).
+- Batch/VRAM scaling at N=2048: unchunked 2.274 ms / 48.4 MB peak;
+  chunk 256 2.753 ms / 20.2 MB; chunk 64 8.441 ms / 16.2 MB. Chunking trades
+  time for memory, as expected.
+- The ARA closure (loss forward + backward) took 4.365 ms on CUDA.
 
 ### Numerical tolerance
 
 `||a - b||^2 = ||a||^2 + ||b||^2 - 2 a.b` loses precision through float32
-cancellation as the dimension grows. Observed maximum absolute difference
-between `torch.cdist()` and the cached-norms implementation:
-
-- D <= 512 (unit-test shapes): at most 5.72e-06, i.e. below 1e-5.
-- D = 1024, N = M = 1024: 1.144e-05 absolute, but only 2.565e-07 relative.
+cancellation as the dimension grows. Across the whole benchmark run the
+maximum observed absolute difference between `torch.cdist()` and the
+cached-norms implementation was 1.526e-05, with a maximum relative difference
+of 3.413e-07.
 
 The documented acceptance criterion is therefore absolute < 2e-5 AND relative
 < 1e-5, which the benchmark satisfies (`PASS`). The unit tests assert the

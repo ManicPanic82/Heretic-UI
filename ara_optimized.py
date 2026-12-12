@@ -35,6 +35,45 @@ from heretic.utils import format_dataset_specification, print
 # --- Optimised KNN Distance Calculation ---
 #
 
+# Bounded cache of squared row norms for invariant KNN reference matrices.
+# Entries hold a weak reference to the tensor so data_ptr reuse after free can
+# never return another tensor's norms.
+_REFERENCE_NORM_CACHE: dict[tuple[Any, ...], tuple[Any, Tensor]] = {}
+_REFERENCE_NORM_CACHE_SIZE = 8
+
+
+def _reference_norms_sq(b: Tensor) -> Tensor:
+    """Squared row norms of a KNN reference matrix, cached by tensor identity.
+
+    ``good_output`` and ``bad_output`` are invariant across every LBFGS
+    iteration of a module, so recomputing their norms on each closure call is
+    wasted work. Reference tensors must not be mutated in place.
+    """
+    key = (
+        b.data_ptr(),
+        tuple(b.shape),
+        b.dtype,
+        b.device.type,
+        b.device.index,
+    )
+    cached = _REFERENCE_NORM_CACHE.get(key)
+    if cached is not None:
+        reference, norms = cached
+        if reference() is b:
+            return norms
+    # Sum of squares directly: vector_norm followed by ** 2 wastes a sqrt.
+    norms = torch.einsum("ij,ij->i", b, b).unsqueeze(1)
+    try:
+        import weakref
+
+        reference = weakref.ref(b)
+    except TypeError:  # Tensor without weakref support: do not cache.
+        return norms
+    if len(_REFERENCE_NORM_CACHE) >= _REFERENCE_NORM_CACHE_SIZE:
+        _REFERENCE_NORM_CACHE.pop(next(iter(_REFERENCE_NORM_CACHE)))
+    _REFERENCE_NORM_CACHE[key] = (reference, norms)
+    return norms
+
 
 def mean_distances_to_knn_optimised(
     a: Tensor,
@@ -78,75 +117,35 @@ def mean_distances_to_knn_optimised(
     """
     N, D = a.shape
     M = b.shape[0]
+    if N == 0:
+        return a.new_zeros((0,))
 
-    # Cache reference row norms (||b_j||^2) — these are invariant across calls
-    # that share the same reference set `b`.
-    b_norms_sq = LA.vector_norm(b, dim=1, keepdim=True) ** 2  # (M, 1)
+    # Reference norms are invariant across LBFGS iterations and cached.
+    b_norms_sq = _reference_norms_sq(b)  # (M, 1)
+    a_norms_sq = torch.einsum("ij,ij->i", a, a).unsqueeze(1)  # (N, 1)
 
-    # Cache query row norms (||a_i||^2) — invariant per-call
-    a_norms_sq = LA.vector_norm(a, dim=1, keepdim=True) ** 2  # (N, 1)
-
-    # Compute dot product matrix: D_dot = a @ b.T  =>  (N, M)
-    # We chunk along dimension 0 to limit temporary VRAM usage.
     if chunk_size is not None and chunk_size < N:
-        # Accumulator for the squared-distance matrix (N, M), initialised to
-        # the broadcasted row-norm sum so we can subtract the 2*dot term later.
-        # We initialise with ||a_i||^2 + ||b_j||^2 broadcasted, then subtract
-        # 2 * dot_product in chunks, then clamp and sqrt.
-        # Actually, we'll build the full distance incrementally chunk-by-chunk
-        # to avoid ever materialising a full (N,M) intermediate if not needed.
-        # Instead, we compute distances row-by-row or in chunks and keep track
-        # of the top-k smallest per row using a running heap approach.
-        # But for simplicity and correctness matching torch.cdist, we'll compute
-        # the full distance matrix in chunks and then topk.
-
-        # Strategy: compute full (N, M) distance matrix in chunks, then topk.
-        # We pre-allocate the output distance matrix.
-        dist = torch.empty((N, M), dtype=torch.float32, device=a.device)
-
-        # Compute ||a_i||^2 + ||b_j||^2 broadcasted once (this is the "bias" term)
-        a_norms_sq_1d = a_norms_sq.squeeze(1)  # (N,)
-        b_norms_sq_1d = b_norms_sq.squeeze(1)  # (M,)
-        # broadcast sum: (N, M)
-        norm_sum = a_norms_sq_1d[:, None] + b_norms_sq_1d[None, :]  # (N, M)
-
+        # Chunks partition the rows of `a`, so each chunk's top-k rows are
+        # distinct output rows. Store only the (N, k) result: the full
+        # (N, M) distance matrix is never allocated and the bias term is
+        # built per chunk rather than as a full (N, M) temporary.
+        nearest_distances = torch.empty((N, k), dtype=a.dtype, device=a.device)
         for chunk_start in range(0, N, chunk_size):
             chunk_end = min(chunk_start + chunk_size, N)
             a_chunk = a[chunk_start:chunk_end]  # (chunk, D)
-
-            # Dot product chunk: a_chunk @ b.T  =>  (chunk, M)
             dot = a_chunk @ b.T  # (chunk, M)
-
-            # Squared distances: norm_sum[chunk_start:chunk_end] - 2 * dot
-            # Clamp small negatives from floating-point rounding before sqrt.
-            chunk_dist = norm_sum[chunk_start:chunk_end] - 2.0 * dot
-            chunk_dist = torch.clamp_min(chunk_dist, 0.0)  # keep non-negative
-            chunk_dist = torch.sqrt(chunk_dist)  # Euclidean distance
-
-            dist[chunk_start:chunk_end] = chunk_dist
+            dist_sq = a_norms_sq[chunk_start:chunk_end] + b_norms_sq.T - 2.0 * dot
+            dist_sq = torch.clamp_min(dist_sq, 0.0)
+            chunk_values, _ = torch.sqrt(dist_sq).topk(k, dim=1, largest=False)
+            nearest_distances[chunk_start:chunk_end] = chunk_values
     else:
-        # Full unchunked computation
-        # Dot product matrix
         dot = a @ b.T  # (N, M)
-
-        # Squared distances: ||a_i||^2 + ||b_j||^2 - 2 * a_i · b_j
-        a_norms_sq_1d = a_norms_sq.squeeze(1)  # (N,)
-        b_norms_sq_1d = b_norms_sq.squeeze(1)  # (M,)
-        # broadcast: (N, M)
-        dist_sq = a_norms_sq_1d[:, None] + b_norms_sq_1d[None, :] - 2.0 * dot  # (N, M)
-
-        # Clamp small negatives from floating-point rounding before sqrt
+        dist_sq = a_norms_sq + b_norms_sq.T - 2.0 * dot  # (N, M)
         dist_sq = torch.clamp_min(dist_sq, 0.0)
-        dist = torch.sqrt(dist_sq)  # Euclidean distance
+        nearest_distances, _ = torch.sqrt(dist_sq).topk(k, dim=1, largest=False)
 
-    # Select k nearest neighbours (smallest distances) per row
-    # distances.topk(k, dim=1, largest=False) returns (values, indices)
-    nearest_distances, _ = dist.topk(k, dim=1, largest=False)
-
-    # Mean of the k smallest distances per row
-    means = nearest_distances.mean(1)
-
-    return means
+    # Mean of the k smallest distances per row.
+    return nearest_distances.mean(1)
 
 
 #
@@ -592,6 +591,22 @@ class OptimisedARA(Modifier[Parameters]):
                 for module_index, module in enumerate(modules):
                     step_start = time.perf_counter()
 
+                    # Per-module profile: timings must not accumulate across
+                    # modules or layers.
+                    lbfgs_profile = {
+                        "outer_step_count": 0,
+                        "closure_invocations": 0,
+                        "total_closure_time": 0.0,
+                        "average_closure_time": 0.0,
+                        "max_closure_time": 0.0,
+                        "forward_objective_time": 0.0,
+                        "backward_time": 0.0,
+                        "lbfgs_step_time": 0.0,
+                        "total_per_module_time": 0.0,
+                        "closure_counts_per_step": [],
+                        "timings_per_step": [],
+                    }
+
                     try:
                         # Cast to Linear to access weights and LoRA adapters.
                         module = cast(Linear, module)
@@ -676,22 +691,10 @@ class OptimisedARA(Modifier[Parameters]):
                         bias = bias.detach().float().to(good_input.device)
 
                     # --- KNN Optimisation Setup ---
-                    # Reference vector norms are cached once per module.
-                    # These are invariant during the optimisation loop.
+                    # Reference norms are cached inside the KNN helper, keyed to
+                    # the invariant reference tensors.
                     if self.settings.profile_memory:
                         mem_before = self._profile_memory_snapshot("before_knn_cache")
-
-                    # Cache reference row norms for KNN (these are based on original good_output/bad_output
-                    # and do NOT change during optimisation since they use the base outputs, not new outputs)
-                    # The original code uses good_output/bad_output (the original captured I/O) as the
-                    # reference for KNN. The new outputs (new_good_output, new_bad_output) are what
-                    # we're modifying. The KNN selects neighbours from the original references.
-                    ref_good_norms_sq = (
-                        LA.vector_norm(good_output, dim=1, keepdim=True) ** 2
-                    )
-                    ref_bad_norms_sq = (
-                        LA.vector_norm(bad_output, dim=1, keepdim=True) ** 2
-                    )
 
                     # --- Objective Function (closure) ---
                     def make_objective(
@@ -702,8 +705,6 @@ class OptimisedARA(Modifier[Parameters]):
                         good_output: Tensor,
                         bad_output: Tensor,
                         parameters: Parameters,
-                        ref_good_norms_sq: Tensor,
-                        ref_bad_norms_sq: Tensor,
                         W_row_norms: Tensor,
                         bias: Tensor | None,
                         knn_chunk_size: int | None,
@@ -761,24 +762,7 @@ class OptimisedARA(Modifier[Parameters]):
                             )
 
                             # --- Measurement after loss computation ---
-                            closure_end = time.perf_counter()
-                            closure_duration = closure_end - closure_start
-
-                            # Update LBFGS profiling counters
-                            lbfgs_profile["total_closure_time"] += closure_duration
-                            lbfgs_profile["closure_counts_per_step"].append(
-                                lbfgs_profile["closure_invocations"]
-                            )
-                            lbfgs_profile["timings_per_step"].append(closure_duration)
-
-                            # Track max and average closure duration
-                            if lbfgs_profile["max_closure_time"] < closure_duration:
-                                lbfgs_profile["max_closure_time"] = closure_duration
-                            # Recompute average
-                            invoc_count = lbfgs_profile["closure_invocations"]
-                            lbfgs_profile["average_closure_time"] = (
-                                lbfgs_profile["total_closure_time"] / invoc_count
-                            )
+                            forward_end = time.perf_counter()
 
                             # VRAM snapshot after closure (before backward)
                             if (
@@ -791,8 +775,30 @@ class OptimisedARA(Modifier[Parameters]):
                                 mem_after = {}
 
                             # --- Backward ---
+                            backward_start = time.perf_counter()
                             optimizer.zero_grad(set_to_none=True)
                             loss.backward()
+                            backward_end = time.perf_counter()
+
+                            # Separate forward-objective and backward costs.
+                            lbfgs_profile["forward_objective_time"] += (
+                                forward_end - closure_start
+                            )
+                            lbfgs_profile["backward_time"] += (
+                                backward_end - backward_start
+                            )
+                            closure_duration = backward_end - closure_start
+                            lbfgs_profile["total_closure_time"] += closure_duration
+                            lbfgs_profile["closure_counts_per_step"].append(
+                                lbfgs_profile["closure_invocations"]
+                            )
+                            lbfgs_profile["timings_per_step"].append(closure_duration)
+                            if lbfgs_profile["max_closure_time"] < closure_duration:
+                                lbfgs_profile["max_closure_time"] = closure_duration
+                            invoc_count = lbfgs_profile["closure_invocations"]
+                            lbfgs_profile["average_closure_time"] = (
+                                lbfgs_profile["total_closure_time"] / invoc_count
+                            )
 
                             # VRAM snapshot after backward
                             if (
@@ -856,8 +862,6 @@ class OptimisedARA(Modifier[Parameters]):
                         good_output=good_output,
                         bad_output=bad_output,
                         parameters=parameters,
-                        ref_good_norms_sq=ref_good_norms_sq,
-                        ref_bad_norms_sq=ref_bad_norms_sq,
                         W_row_norms=W_row_norms,
                         bias=bias,
                         knn_chunk_size=knn_chunk_size,
@@ -954,6 +958,11 @@ class OptimisedARA(Modifier[Parameters]):
                 f"  Average closure time: {lbfgs_profile['average_closure_time']:.6f}s"
             )
             print(f"  Max closure time: {lbfgs_profile['max_closure_time']:.6f}s")
+            print(
+                f"  Forward objective time: "
+                f"{lbfgs_profile['forward_objective_time']:.4f}s"
+            )
+            print(f"  Backward time: {lbfgs_profile['backward_time']:.4f}s")
             if torch.cuda.is_available():
                 print(
                     f"  Peak VRAM after optimisation: "
