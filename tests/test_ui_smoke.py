@@ -21,8 +21,8 @@ def test_main_window_builds_all_pages_and_controls():
 
     window = MainWindow()
 
-    assert window.nav.count() == 10
-    assert window.pages.count() == 10
+    assert window.nav.count() == 11
+    assert window.pages.count() == 11
     assert [window.nav.item(i).text() for i in range(window.nav.count())] == [
         "Overview",
         "Install",
@@ -34,6 +34,7 @@ def test_main_window_builds_all_pages_and_controls():
         "Benchmark",
         "Reproduction Tools",
         "Chat",
+        "Mind Lab",
     ]
     assert window.models_table.columnCount() == 2
     assert window.progress.value() == 0

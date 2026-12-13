@@ -47,6 +47,13 @@ class RunProfiler:
         self.last_trial_at: float | None = None
         self.trial_seconds: list[float] = []
         self.samples: deque[dict[str, float]] = deque(maxlen=max_resource_samples)
+        self.events: deque[dict[str, Any]] = deque(maxlen=500)
+
+    def _record_event(self, label: str, now: float) -> None:
+        self.events.append({
+            "elapsed_seconds": round(max(0.0, now - self.started), 3),
+            "label": label,
+        })
 
     def _change_phase(self, phase: str, now: float) -> None:
         if phase == self.current_phase:
@@ -55,6 +62,7 @@ class RunProfiler:
             self.phase_seconds[self.current_phase] += max(0.0, now - self.phase_started)
         self.current_phase = phase
         self.phase_started = now
+        self._record_event(phase, now)
 
     def record_log(self, line: str) -> None:
         now = time.perf_counter()
@@ -73,6 +81,7 @@ class RunProfiler:
                     self.trial_seconds.append(max(0.0, now - self.last_trial_at))
                 self.trial_numbers.append(current)
                 self.last_trial_at = now
+                self._record_event(f"Trial {current} of {total}", now)
 
     def record_resource_sample(self, **metrics: float) -> None:
         sample = {
@@ -129,6 +138,7 @@ class RunProfiler:
             "resource_summary_scope": "all samples observed during this run",
             "resource_summary": resource_summary,
             "resource_samples": list(self.samples),
+            "events": list(self.events),
         }
 
 

@@ -41,6 +41,7 @@ from .chat import (
     summarize_results,
 )
 from .performance import RunProfiler, speed_profile_values
+from .mind_lab import MindLabPage
 from .runtime import (
     clean_slug,
     cuda_device_visibility,
@@ -564,6 +565,7 @@ class MainWindow(QMainWindow):
             "Benchmark",
             "Reproduction Tools",
             "Chat",
+            "Mind Lab",
         ]
         for name in names:
             self.nav.addItem(QListWidgetItem(name))
@@ -583,6 +585,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._benchmark_page())
         self.pages.addWidget(self._tools_page())
         self.pages.addWidget(self._chat_page())
+        self.mind_lab = MindLabPage()
+        self.pages.addWidget(self.mind_lab)
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.nav.setCurrentRow(0)
 
@@ -2525,6 +2529,7 @@ class MainWindow(QMainWindow):
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
         self.run_profiler = RunProfiler()
+        self.mind_lab.set_run(self.run_profiler, model, "Running")
         self._flush_display_log()
         self._flush_run_log()
         self.active_log_path = run_dir / "heretic-ui.log"
@@ -2697,6 +2702,7 @@ class MainWindow(QMainWindow):
                     ram_percent=ram.percent,
                     ram_used_gb=ram.used / (1024**3),
                 )
+                self.mind_lab.refresh()
         except Exception:
             pass
         if self._gpu_query.state() == QProcess.ProcessState.NotRunning:
@@ -2753,6 +2759,7 @@ class MainWindow(QMainWindow):
                     except ValueError:
                         pass
             if gpu_lines:
+                self.mind_lab.refresh()
                 self._set_card(self.gpu_metric, "GPU", "\n".join(gpu_lines))
                 self._set_card(self.vram_metric, "GPU memory", "\n".join(memory_lines))
                 return
@@ -3226,6 +3233,7 @@ class MainWindow(QMainWindow):
             return
         if self.run_profiler is not None:
             self.run_profiler.record_log(clean)
+            self.mind_lab.refresh()
         self.append_run_log(clean)
         lowered = clean.lower()
         for token, label in PHASES_LOWER:
@@ -3325,6 +3333,8 @@ class MainWindow(QMainWindow):
                 )
                 if self.run_profiler is not None:
                     report = self.run_profiler.finish()
+                    self.mind_lab.set_status(status_text)
+                    self.mind_lab.refresh()
                     report_name = (
                         "performance-export.json"
                         if self.active_process_kind == "export"
