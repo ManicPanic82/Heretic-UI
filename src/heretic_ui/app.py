@@ -216,7 +216,7 @@ class OllamaLister(QObject):
         self.finished.emit(ollama_models())
 
 
-def supported_cuda_devices(python_path: Path) -> str | None:
+def supported_cuda_devices(python_path: Path) -> tuple[str | None, list[int]]:
     """Return the CUDA visibility mask for bitsandbytes 4-bit.
 
     None means all detected devices are supported. An empty string means no
@@ -225,14 +225,21 @@ def supported_cuda_devices(python_path: Path) -> str | None:
     """
     script = r"""
 import json, torch
-supported, total = [], 0
+supported, total, uuids = [], 0, []
 if torch.cuda.is_available():
     total = torch.cuda.device_count()
     for i in range(total):
         p = torch.cuda.get_device_properties(i)
+        uuid = getattr(p, "uuid", None)
+        if not uuid:
+            raise RuntimeError(
+                "This PyTorch build does not expose physical CUDA device UUIDs; "
+                "refusing to construct an unsafe GPU visibility mask."
+            )
+        uuids.append(str(uuid))
         if (p.major, p.minor) >= (6, 0):
             supported.append(i)
-print(json.dumps({"supported": supported, "total": total}))
+print(json.dumps({"supported": supported, "total": total, "uuids": uuids}))
 """
     try:
         result = subprocess.run(
@@ -255,7 +262,9 @@ print(json.dumps({"supported": supported, "total": total}))
         if not isinstance(data, dict):
             raise ValueError("CUDA probe returned an unexpected response")
         indices, total = data.get("supported"), data.get("total")
-        return cuda_device_visibility(indices, total)
+        uuids = data.get("uuids")
+        visibility = cuda_device_visibility(indices, total, uuids)
+        return visibility, sorted(set(indices))
     except (
         OSError,
         subprocess.SubprocessError,
@@ -1951,7 +1960,7 @@ class MainWindow(QMainWindow):
                 return
         if launch_config.get("quantization") == "bnb_4bit":
             try:
-                cuda_devices = supported_cuda_devices(self.env_python)
+                cuda_devices, visible_device_indices = supported_cuda_devices(self.env_python)
             except RuntimeError as exc:
                 QMessageBox.critical(
                     self,
@@ -1982,7 +1991,7 @@ class MainWindow(QMainWindow):
                 max_memory = launch_config.get("max_memory")
                 if isinstance(max_memory, dict):
                     launch_config["max_memory"] = remap_max_memory_for_cuda_visibility(
-                        max_memory, cuda_devices
+                        max_memory, cuda_devices, visible_device_indices
                     )
                     config_path.write_text(
                         tomli_w.dumps(launch_config), encoding="utf-8"

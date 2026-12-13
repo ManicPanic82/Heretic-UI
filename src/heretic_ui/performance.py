@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
 
 TRIAL_RE = re.compile(r"Running trial\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
@@ -29,7 +29,14 @@ PHASES = (
 class RunProfiler:
     """Collect elapsed time, log-derived phases/trials, and sampled resources."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_resource_samples: int = 2000) -> None:
+        if not isinstance(max_resource_samples, int) or max_resource_samples < 1:
+            raise ValueError("max_resource_samples must be a positive integer")
+        self.max_resource_samples = max_resource_samples
+        self.total_resource_samples = 0
+        self.resource_totals: dict[str, float] = defaultdict(float)
+        self.resource_counts: dict[str, int] = defaultdict(int)
+        self.resource_maxima: dict[str, float] = {}
         self.started = time.perf_counter()
         self.finished: float | None = None
         self.current_phase: str | None = None
@@ -39,7 +46,7 @@ class RunProfiler:
         self.trial_total: int | None = None
         self.last_trial_at: float | None = None
         self.trial_seconds: list[float] = []
-        self.samples: list[dict[str, float]] = []
+        self.samples: deque[dict[str, float]] = deque(maxlen=max_resource_samples)
 
     def _change_phase(self, phase: str, now: float) -> None:
         if phase == self.current_phase:
@@ -76,6 +83,15 @@ class RunProfiler:
         if sample:
             sample["elapsed_seconds"] = max(0.0, time.perf_counter() - self.started)
             self.samples.append(sample)
+            self.total_resource_samples += 1
+            for key, value in metrics.items():
+                if not isinstance(value, (int, float)):
+                    continue
+                numeric = float(value)
+                metric = str(key)
+                self.resource_totals[metric] += numeric
+                self.resource_counts[metric] += 1
+                self.resource_maxima[metric] = max(numeric, self.resource_maxima.get(metric, numeric))
 
     def finish(self) -> dict[str, Any]:
         if self.finished is None:
@@ -90,13 +106,13 @@ class RunProfiler:
             if self.trial_seconds else None
         )
         resource_summary: dict[str, dict[str, float]] = {}
-        keys = sorted({key for sample in self.samples for key in sample if key != "elapsed_seconds"})
-        for key in keys:
-            values = [sample[key] for sample in self.samples if key in sample]
-            if values:
+        for key in sorted(self.resource_counts):
+            count = self.resource_counts[key]
+            if count:
                 resource_summary[key] = {
-                    "average": round(sum(values) / len(values), 3),
-                    "maximum": round(max(values), 3),
+                    "average": round(self.resource_totals[key] / count, 3),
+                    "maximum": round(self.resource_maxima[key], 3),
+                    "sample_count": count,
                 }
         return {
             "schema_version": 1,
@@ -107,9 +123,12 @@ class RunProfiler:
             "last_trial_observed": self.trial_numbers[-1] if self.trial_numbers else None,
             "configured_trial_total": self.trial_total,
             "average_seconds_between_trial_starts": round(trial_average, 3) if trial_average is not None else None,
-            "resource_sample_count": len(self.samples),
+            "resource_sample_count": self.total_resource_samples,
+            "resource_samples_retained": len(self.samples),
+            "resource_sample_limit": self.max_resource_samples,
+            "resource_summary_scope": "all samples observed during this run",
             "resource_summary": resource_summary,
-            "resource_samples": self.samples,
+            "resource_samples": list(self.samples),
         }
 
 

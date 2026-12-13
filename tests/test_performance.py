@@ -33,3 +33,25 @@ def test_profiler_handles_no_logs_or_samples():
     assert report["trials_observed"] == 0
     assert report["resource_sample_count"] == 0
     assert report["average_seconds_between_trial_starts"] is None
+
+
+def test_profiler_bounds_samples_but_keeps_all_run_aggregates():
+    profiler = RunProfiler(max_resource_samples=3)
+    for value in range(10):
+        profiler.record_resource_sample(gpu_percent=value)
+
+    report = profiler.finish()
+    assert report["resource_sample_count"] == 10
+    assert report["resource_samples_retained"] == 3
+    assert report["resource_sample_limit"] == 3
+    assert [item["gpu_percent"] for item in report["resource_samples"]] == [7.0, 8.0, 9.0]
+    assert report["resource_summary"]["gpu_percent"] == {
+        "average": 4.5, "maximum": 9.0, "sample_count": 10
+    }
+
+
+def test_profiler_rejects_invalid_sample_limit():
+    import pytest
+
+    with pytest.raises(ValueError):
+        RunProfiler(max_resource_samples=0)

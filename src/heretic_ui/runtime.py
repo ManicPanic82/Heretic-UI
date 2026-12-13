@@ -69,10 +69,14 @@ def validate_config_shape(config: Any) -> list[str]:
     return issues
 
 
-def cuda_device_visibility(supported: list[int], total: int) -> str | None:
-    """Build CUDA_VISIBLE_DEVICES for supported physical device indices.
+def cuda_device_visibility(
+    supported: list[int], total: int, device_uuids: list[str] | None = None
+) -> str | None:
+    """Build a CUDA visibility mask using physical UUIDs when available.
 
-    None means every device is supported; an empty string means none are.
+    The indices are logical indices in the probing process. UUIDs preserve
+    physical identity even when that process inherited a CUDA visibility mask.
+    None means all detected devices are supported; an empty string means none.
     """
     if not isinstance(total, int) or total < 0:
         raise ValueError("total must be a non-negative integer")
@@ -82,6 +86,16 @@ def cuda_device_visibility(supported: list[int], total: int) -> str | None:
     ):
         raise ValueError("supported device indices must be within the detected range")
     indices = sorted(set(supported))
+    if device_uuids is not None:
+        if len(device_uuids) != total or any(
+            not isinstance(value, str) or not value.strip() for value in device_uuids
+        ):
+            raise ValueError("device UUIDs must identify every detected CUDA device")
+        if total == 0 or not indices:
+            return ""
+        if len(indices) == total:
+            return None
+        return ",".join(device_uuids[index].strip() for index in indices)
     if total == 0 or not indices:
         return ""
     if len(indices) == total:
@@ -90,18 +104,32 @@ def cuda_device_visibility(supported: list[int], total: int) -> str | None:
 
 
 def remap_max_memory_for_cuda_visibility(
-    max_memory: dict[str, str], visibility: str | None
+    max_memory: dict[str, str],
+    visibility: str | None,
+    visible_device_indices: list[int] | None = None,
 ) -> dict[str, str]:
-    """Remap Accelerate GPU memory keys after CUDA_VISIBLE_DEVICES renumbers GPUs."""
+    """Remap Accelerate GPU memory keys after CUDA_VISIBLE_DEVICES renumbers GPUs.
+
+    When visibility contains UUIDs, visible_device_indices supplies the original
+    logical indices in the exact order used to construct that UUID mask.
+    """
     if visibility is None:
         return dict(max_memory)
-    visible = [int(index) for index in visibility.split(",") if index.strip()]
+    if visible_device_indices is not None:
+        visible = list(visible_device_indices)
+    else:
+        try:
+            visible = [int(index) for index in visibility.split(",") if index.strip()]
+        except ValueError as exc:
+            raise ValueError(
+                "UUID visibility masks require visible_device_indices"
+            ) from exc
     remapped: dict[str, str] = {}
     for key, value in max_memory.items():
         if str(key).isdigit():
-            physical_index = int(key)
-            if physical_index in visible:
-                remapped[str(visible.index(physical_index))] = value
+            original_index = int(key)
+            if original_index in visible:
+                remapped[str(visible.index(original_index))] = value
         else:
             remapped[key] = value
     return remapped
