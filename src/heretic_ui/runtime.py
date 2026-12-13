@@ -23,7 +23,9 @@ def export_model_name(model: str, chosen: str = "") -> str:
     """Name an exported model: the user's choice, else ``<model>-Heretic``."""
     if chosen.strip():
         return clean_slug(chosen)
-    label = Path(model).name or model
+    # Accept Windows separators on every platform: a Linux/macOS install can
+    # receive a Windows path pasted from another machine.
+    label = Path(model.replace("\\", "/")).name or model
     return clean_slug(f"{label}-Heretic")
 
 
