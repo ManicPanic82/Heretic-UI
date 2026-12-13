@@ -55,3 +55,16 @@ def test_profiler_rejects_invalid_sample_limit():
 
     with pytest.raises(ValueError):
         RunProfiler(max_resource_samples=0)
+
+
+def test_profiler_records_events_for_mind_lab_timeline():
+    profiler = RunProfiler()
+    profiler.record_log("Loading model")
+    profiler.record_log("Running trial 1 of 2")
+    profiler.record_log("Running trial 2 of 2")
+    report = profiler.finish()
+
+    assert [event["label"] for event in report["events"]] == [
+        "Loading model", "Optimizing", "Trial 1 of 2", "Trial 2 of 2"
+    ]
+    assert report["events"][-1]["elapsed_seconds"] >= 0
