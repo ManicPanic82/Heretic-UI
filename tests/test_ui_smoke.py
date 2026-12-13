@@ -20,8 +20,9 @@ def test_main_window_builds_all_pages_and_controls():
 
     window = MainWindow()
 
-    assert window.nav.count() == 9
-    assert window.pages.count() == 9
+    assert window.nav.count() == 10
+    assert window.pages.count() == 10
+    assert window.models_table.columnCount() == 2
     assert window.progress.value() == 0
     assert window.config_editor.toPlainText()
     assert window.history_list.count() >= 0

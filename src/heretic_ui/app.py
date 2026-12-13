@@ -49,6 +49,7 @@ from .runtime import (
     heretic_checkpoint_path,
     is_heretic_v2,
     launch_config_with_remapped_memory,
+    local_model_entries,
     load_run_metadata,
     is_supported_torch,
     rename_exported_model,
@@ -493,6 +494,10 @@ class MainWindow(QMainWindow):
         )
         self.model_edit.setText(str(self.user_settings.value("last_model", "")))
         self.max_memory_edit.setText(str(self.user_settings.value("max_memory", "")))
+        self._local_models_folder = str(
+            self.user_settings.value("models_folder", "") or ""
+        )
+        self._local_model_names: list[str] = []
         self._ollama_names: list[str] = []
         self._ollama_loading = False
         self._ollama_lister = OllamaLister()
@@ -552,6 +557,7 @@ class MainWindow(QMainWindow):
             "Overview",
             "Install",
             "New Run",
+            "Models",
             "Advanced Config",
             "Run Monitor",
             "Chat",
@@ -570,6 +576,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._overview_page())
         self.pages.addWidget(self._install_page())
         self.pages.addWidget(self._run_page())
+        self.pages.addWidget(self._models_page())
         self.pages.addWidget(self._advanced_page())
         self.pages.addWidget(self._monitor_page())
         self.pages.addWidget(self._chat_page())
@@ -1526,6 +1533,143 @@ class MainWindow(QMainWindow):
         if folder:
             self.model_edit.setText(folder)
 
+    def _models_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Models",
+            "Every model available on this system: Hugging Face cache, Ollama "
+            "and local folders. Select one to use it on the New Run page.",
+        )
+        toolbar = QHBoxLayout()
+        self.models_filter = QLineEdit()
+        self.models_filter.setPlaceholderText("Filter models")
+        self.models_filter.setClearButtonEnabled(True)
+        self.models_filter.textChanged.connect(self._filter_models_table)
+        toolbar.addWidget(self.models_filter, 1)
+        self.models_refresh = QPushButton("Refresh")
+        self.models_refresh.setToolTip(
+            "Rescan the Hugging Face cache, Ollama and the local models folder"
+        )
+        self.models_refresh.clicked.connect(self._reload_model_choices)
+        toolbar.addWidget(self.models_refresh)
+        self.models_browse = QPushButton("Choose folder.")
+        self.models_browse.clicked.connect(self._browse_models_folder)
+        toolbar.addWidget(self.models_browse)
+        layout.addLayout(toolbar)
+
+        self.models_table = QTableWidget(0, 2)
+        self.models_table.setHorizontalHeaderLabels(["Model", "Source"])
+        self.models_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.models_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.models_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.models_table.verticalHeader().setVisible(False)
+        header = self.models_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.models_table.doubleClicked.connect(self._use_selected_model)
+        layout.addWidget(self.models_table, 1)
+
+        footer = QHBoxLayout()
+        self.models_status = QLabel("Scanning.")
+        self.models_status.setObjectName("muted")
+        footer.addWidget(self.models_status, 1)
+        self.models_use = QPushButton("Use selected model")
+        self.models_use.clicked.connect(self._use_selected_model)
+        footer.addWidget(self.models_use)
+        layout.addLayout(footer)
+
+        page.setLayout(layout)
+        self._render_model_table()
+        return page
+
+    def _browse_models_folder(self) -> None:
+        start = self._local_models_folder or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Choose models folder", start)
+        if not folder:
+            return
+        self._local_models_folder = folder
+        self.user_settings.setValue("models_folder", folder)
+        self._populate_model_choices()
+
+    def _render_model_table(self) -> None:
+        if not hasattr(self, "models_table"):
+            return
+        selected = self._selected_model_value()
+        entries: list[tuple[str, str]] = []
+        entries.extend(
+            (name, "Hugging Face cache")
+            for name in getattr(self, "_hf_model_names", [])
+        )
+        entries.extend((name, "Ollama") for name in getattr(self, "_ollama_names", []))
+        entries.extend(
+            (name, "Local folder") for name in getattr(self, "_local_model_names", [])
+        )
+        self.models_table.setUpdatesEnabled(False)
+        self.models_table.setRowCount(0)
+        for value, source in entries:
+            row = self.models_table.rowCount()
+            self.models_table.insertRow(row)
+            item = QTableWidgetItem(value)
+            item.setData(Qt.ItemDataRole.UserRole, value)
+            self.models_table.setItem(row, 0, item)
+            self.models_table.setItem(row, 1, QTableWidgetItem(source))
+        self.models_table.setUpdatesEnabled(True)
+        self._filter_models_table()
+        if selected:
+            for row in range(self.models_table.rowCount()):
+                item = self.models_table.item(row, 0)
+                if (
+                    item is not None
+                    and item.data(Qt.ItemDataRole.UserRole) == selected
+                    and not self.models_table.isRowHidden(row)
+                ):
+                    self.models_table.selectRow(row)
+                    break
+        suffix = (
+            " (checking Ollama.)" if getattr(self, "_ollama_loading", False) else ""
+        )
+        self.models_status.setText(f"{len(entries)} model(s) found{suffix}")
+
+    def _filter_models_table(self, *_: Any) -> None:
+        if not hasattr(self, "models_table"):
+            return
+        needle = self.models_filter.text().strip().lower()
+        for row in range(self.models_table.rowCount()):
+            parts = [
+                self.models_table.item(row, column).text()
+                if self.models_table.item(row, column) is not None
+                else ""
+                for column in range(self.models_table.columnCount())
+            ]
+            self.models_table.setRowHidden(
+                row, bool(needle) and needle not in " ".join(parts).lower()
+            )
+
+    def _selected_model_value(self) -> str:
+        if not hasattr(self, "models_table"):
+            return ""
+        row = self.models_table.currentRow()
+        if row < 0:
+            return ""
+        item = self.models_table.item(row, 0)
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _use_selected_model(self, *_: Any) -> None:
+        value = self._selected_model_value()
+        if not value:
+            self.models_status.setText("Select a model first.")
+            return
+        self.model_edit.setText(value)
+        self._save_user_settings()
+        self.models_status.setText(f"Using {value}")
+        self.nav.setCurrentRow(2)
+
     def _reload_model_choices(self, *_: Any) -> None:
         self._populate_model_choices(reload_ollama=True)
 
@@ -1540,6 +1684,7 @@ class MainWindow(QMainWindow):
             else "Ollama is not installed; only Hugging Face models are listed"
         )
         self._hf_model_names = huggingface_cached_models()
+        self._local_model_names = local_model_entries(self._local_models_folder)
         self._rebuild_model_choices()
 
     def _on_ollama_models(self, names: list[str]) -> None:
@@ -1594,6 +1739,7 @@ class MainWindow(QMainWindow):
         self.model_edit.setText(current)
         self.model_edit.blockSignals(False)
         self._update_model_hint()
+        self._render_model_table()
 
     def _update_model_hint(self) -> None:
         value = self.model_edit.text()
@@ -2391,7 +2537,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.phase_label.setText("Starting Heretic…")
         self.trial_label.setText(f"{process_kind}: {model}")
-        self.nav.setCurrentRow(4)
+        self.nav.setCurrentRow(5)
 
         runner = Path(__file__).with_name("runner.py")
         run_dir = run_dir.resolve()
@@ -2729,7 +2875,7 @@ class MainWindow(QMainWindow):
                 config = tomllib.loads(self.config_editor.toPlainText())
             except Exception as exc:
                 QMessageBox.critical(self, "Invalid configuration", str(exc))
-                self.nav.setCurrentRow(3)
+                self.nav.setCurrentRow(4)
                 return
         else:
             config = self._compose_config()
@@ -2741,7 +2887,7 @@ class MainWindow(QMainWindow):
                 "\n\n".join(issues)
                 + "\n\nOpen Advanced Config to correct the settings.",
             )
-            self.nav.setCurrentRow(3)
+            self.nav.setCurrentRow(4)
             return
 
         workspace = Path(self.workspace_edit.text()).expanduser().resolve()
@@ -2789,7 +2935,7 @@ class MainWindow(QMainWindow):
                 config = tomllib.loads(self.config_editor.toPlainText())
             except Exception as exc:
                 QMessageBox.critical(self, "Invalid configuration", str(exc))
-                self.nav.setCurrentRow(3)
+                self.nav.setCurrentRow(4)
                 return
         else:
             config = self._compose_config()

@@ -227,6 +227,33 @@ def launch_config_with_remapped_memory(
     return result
 
 
+def local_model_entries(root: str | Path | None) -> list[str]:
+    """Return model folders or GGUF files directly under ``root``.
+
+    A directory counts as a model when it contains a ``config.json``; a
+    ``.gguf`` file counts on its own. Missing or unreadable roots yield [].
+    """
+    if not root:
+        return []
+    base = Path(root)
+    try:
+        if not base.is_dir():
+            return []
+        children = sorted(base.iterdir(), key=lambda path: path.name.lower())
+    except OSError:
+        return []
+    entries: list[str] = []
+    for child in children:
+        try:
+            if child.is_dir() and (child / "config.json").is_file():
+                entries.append(str(child))
+            elif child.is_file() and child.suffix.lower() == ".gguf":
+                entries.append(str(child))
+        except OSError:
+            continue
+    return entries
+
+
 def is_supported_torch(version: str | None) -> bool:
     """Heretic's documented minimum is PyTorch 2.6."""
     if not version:

@@ -201,3 +201,24 @@ def test_cuda_visibility_rejects_missing_or_incomplete_uuid_data():
 
     with pytest.raises(ValueError):
         cuda_device_visibility([0], 2, ["GPU-only-one"])
+
+
+def test_local_model_entries_finds_model_folders_and_gguf_files(tmp_path: Path):
+    from heretic_ui.runtime import local_model_entries
+
+    model_dir = tmp_path / "Qwen3-4B"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    plain_dir = tmp_path / "not-a-model"
+    plain_dir.mkdir()
+    (tmp_path / "tiny.gguf").write_text("x", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
+
+    entries = local_model_entries(tmp_path)
+
+    assert str(model_dir) in entries
+    assert str(tmp_path / "tiny.gguf") in entries
+    assert str(plain_dir) not in entries
+    assert str(tmp_path / "notes.txt") not in entries
+    assert local_model_entries(None) == []
+    assert local_model_entries(tmp_path / "missing") == []
