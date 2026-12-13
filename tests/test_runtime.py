@@ -203,6 +203,15 @@ def test_cuda_visibility_rejects_missing_or_incomplete_uuid_data():
         cuda_device_visibility([0], 2, ["GPU-only-one"])
 
 
+def test_cuda_visibility_prefixes_bare_uuid_tokens():
+    from heretic_ui.runtime import cuda_device_visibility
+
+    # Torch reports bare UUIDs on Windows, but CUDA only matches GPU-<uuid>.
+    assert cuda_device_visibility([0], 2, ["bare-a", "bare-b"]) == "GPU-bare-a"
+    assert cuda_device_visibility([1], 2, ["GPU-a", "b"]) == "GPU-b"
+    assert cuda_device_visibility([0, 1], 2, ["a", "b"]) is None
+
+
 def test_local_model_entries_finds_model_folders_and_gguf_files(tmp_path: Path):
     from heretic_ui.runtime import local_model_entries
 

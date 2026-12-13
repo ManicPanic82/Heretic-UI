@@ -119,6 +119,17 @@ def validate_config_shape(config: Any) -> list[str]:
     return issues
 
 
+def cuda_uuid_token(value: str) -> str:
+    """Return the canonical ``GPU-<uuid>`` form CUDA accepts in a mask.
+
+    PyTorch reports bare UUIDs on some platforms (notably Windows), but
+    CUDA_VISIBLE_DEVICES only matches the prefixed identifier; a bare UUID
+    hides every device.
+    """
+    token = value.strip()
+    return token if token.upper().startswith("GPU-") else f"GPU-{token}"
+
+
 def cuda_device_visibility(
     supported: list[int], total: int, device_uuids: list[str] | None = None
 ) -> str | None:
@@ -144,7 +155,7 @@ def cuda_device_visibility(
             return ""
         if len(indices) == total:
             return None
-        return ",".join(device_uuids[index].strip() for index in indices)
+        return ",".join(cuda_uuid_token(device_uuids[index]) for index in indices)
     if total == 0 or not indices:
         return ""
     if len(indices) == total:
