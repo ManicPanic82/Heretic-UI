@@ -216,7 +216,7 @@ class OllamaLister(QObject):
         self.finished.emit(ollama_models())
 
 
-def supported_cuda_devices(python_path: Path) -> str | None:
+def supported_cuda_devices(python_path: Path) -> tuple[str | None, list[int]]:
     """Return the CUDA visibility mask for bitsandbytes 4-bit.
 
     None means all detected devices are supported. An empty string means no
@@ -263,7 +263,8 @@ print(json.dumps({"supported": supported, "total": total, "uuids": uuids}))
             raise ValueError("CUDA probe returned an unexpected response")
         indices, total = data.get("supported"), data.get("total")
         uuids = data.get("uuids")
-        return cuda_device_visibility(indices, total, uuids)
+        visibility = cuda_device_visibility(indices, total, uuids)
+        return visibility, sorted(set(indices))
     except (
         OSError,
         subprocess.SubprocessError,
@@ -1957,7 +1958,7 @@ class MainWindow(QMainWindow):
                 return
         if launch_config.get("quantization") == "bnb_4bit":
             try:
-                cuda_devices = supported_cuda_devices(self.env_python)
+                cuda_devices, visible_device_indices = supported_cuda_devices(self.env_python)
             except RuntimeError as exc:
                 QMessageBox.critical(
                     self,
@@ -1987,19 +1988,8 @@ class MainWindow(QMainWindow):
                 self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
                 max_memory = launch_config.get("max_memory")
                 if isinstance(max_memory, dict):
-                    probe_data = json.loads(
-                        subprocess.run(
-                            [str(self.env_python), "-c",
-                             "import json, torch; print(json.dumps([str(torch.cuda.get_device_properties(i).uuid) for i in range(torch.cuda.device_count())]))"],
-                            capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=30, check=True,
-                        ).stdout.strip().splitlines()[-1]
-                    )
-                    visible_uuids = [item.strip() for item in cuda_devices.split(",")]
-                    all_uuids = probe_data
-                    visible_indices = [all_uuids.index(item) for item in visible_uuids]
                     launch_config["max_memory"] = remap_max_memory_for_cuda_visibility(
-                        max_memory, cuda_devices, visible_indices
+                        max_memory, cuda_devices, visible_device_indices
                     )
                     config_path.write_text(
                         tomli_w.dumps(launch_config), encoding="utf-8"
