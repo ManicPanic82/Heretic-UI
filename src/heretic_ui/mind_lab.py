@@ -10,7 +10,6 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -39,9 +38,20 @@ PALETTE = {
 class TimelineChart(QWidget):
     """Small dependency-free Qt chart for timestamped run telemetry."""
 
-    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        parent: QWidget | None = None,
+        *,
+        x_axis_label: str = "Run start",
+        x_suffix: str = "s",
+        fixed_y_max: float | None = 100.0,
+    ) -> None:
         super().__init__(parent)
         self.title = title
+        self.x_axis_label = x_axis_label
+        self.x_suffix = x_suffix
+        self.fixed_y_max = fixed_y_max
         self.series: list[tuple[str, list[tuple[float, float]], str]] = []
         self.empty_message = "Waiting for measurements…"
         self.setMinimumHeight(220)
@@ -81,7 +91,7 @@ class TimelineChart(QWidget):
 
         max_x = max((point[0] for point in values), default=1.0) or 1.0
         max_y = max((point[1] for point in values), default=1.0)
-        max_y = max(100.0, max_y * 1.12)
+        max_y = self.fixed_y_max or max(1.0, max_y * 1.12)
         grid_pen = QPen(QColor(PALETTE["border"]))
         grid_pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(grid_pen)
@@ -94,8 +104,10 @@ class TimelineChart(QWidget):
             painter.drawText(8, int(y + 4), f"{max_y * (4-index) / 4:.0f}")
             painter.setPen(grid_pen)
         painter.setPen(QColor(PALETTE["muted"]))
-        painter.drawText(int(left), self.height() - 10, "Run start")
-        painter.drawText(int(right - 55), self.height() - 10, f"{max_x:.0f}s")
+        painter.drawText(int(left), self.height() - 10, self.x_axis_label)
+        painter.drawText(
+            int(right - 55), self.height() - 10, f"{max_x:.0f}{self.x_suffix}"
+        )
 
         legend_x = int(left)
         for name, points, color in self.series:
@@ -169,7 +181,12 @@ class MindLabPage(QWidget):
         root.addWidget(self.progress)
 
         self.resource_chart = TimelineChart("LIVE RESOURCE TIMELINE · UTILISATION (%)")
-        self.trial_chart = TimelineChart("TRIAL CADENCE · SECONDS BETWEEN TRIAL STARTS")
+        self.trial_chart = TimelineChart(
+            "TRIAL CADENCE · SECONDS BETWEEN TRIAL STARTS",
+            x_axis_label="Trial number",
+            x_suffix="",
+            fixed_y_max=None,
+        )
         root.addWidget(self.resource_chart, 2)
         root.addWidget(self.trial_chart, 1)
 
@@ -271,7 +288,7 @@ class MindLabPage(QWidget):
         )
 
         cadence = [
-            (float(index + 1), float(value))
+            (float(index + 2), float(value))
             for index, value in enumerate(profiler.trial_seconds)
         ]
         self.trial_chart.set_series(
