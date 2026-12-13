@@ -43,9 +43,9 @@ from .chat import (
 from .performance import RunProfiler, speed_profile_values
 from .runtime import (
     clean_slug,
+    cuda_device_visibility,
     discover_runs,
     export_model_name,
-    filter_cuda_visibility,
     heretic_checkpoint_path,
     is_heretic_v2,
     launch_config_with_remapped_memory,

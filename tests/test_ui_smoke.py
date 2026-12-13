@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -84,3 +85,23 @@ def test_main_window_builds_all_pages_and_controls():
 
     window.close()
     app.processEvents()
+
+
+def test_supported_cuda_devices_returns_visibility_and_indices(monkeypatch):
+    from types import SimpleNamespace
+
+    from heretic_ui import app as app_module
+
+    payload = '{"supported": [1], "total": 2, "uuids": ["GPU-a", "GPU-b"]}'
+    monkeypatch.setattr(
+        app_module.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=payload, stderr=""
+        ),
+    )
+
+    visibility, indices = app_module.supported_cuda_devices(Path("python"))
+
+    assert visibility == "GPU-b"
+    assert indices == [1]
