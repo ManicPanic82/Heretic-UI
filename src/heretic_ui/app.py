@@ -556,14 +556,14 @@ class MainWindow(QMainWindow):
         names = [
             "Overview",
             "Install",
-            "New Run",
             "Models",
+            "New Run",
             "Advanced Config",
             "Run Monitor",
-            "Chat",
-            "Benchmark",
             "Run History",
+            "Benchmark",
             "Reproduction Tools",
+            "Chat",
         ]
         for name in names:
             self.nav.addItem(QListWidgetItem(name))
@@ -575,14 +575,14 @@ class MainWindow(QMainWindow):
 
         self.pages.addWidget(self._overview_page())
         self.pages.addWidget(self._install_page())
-        self.pages.addWidget(self._run_page())
         self.pages.addWidget(self._models_page())
+        self.pages.addWidget(self._run_page())
         self.pages.addWidget(self._advanced_page())
         self.pages.addWidget(self._monitor_page())
-        self.pages.addWidget(self._chat_page())
-        self.pages.addWidget(self._benchmark_page())
         self.pages.addWidget(self._history_page())
+        self.pages.addWidget(self._benchmark_page())
         self.pages.addWidget(self._tools_page())
+        self.pages.addWidget(self._chat_page())
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.nav.setCurrentRow(0)
 
@@ -672,7 +672,7 @@ class MainWindow(QMainWindow):
         install.clicked.connect(lambda: self.nav.setCurrentRow(1))
         new_run = QPushButton("Configure a run")
         new_run.setObjectName("primary")
-        new_run.clicked.connect(lambda: self.nav.setCurrentRow(2))
+        new_run.clicked.connect(lambda: self.nav.setCurrentRow(3))
         row.addWidget(refresh)
         row.addWidget(install)
         row.addWidget(new_run)
@@ -1668,7 +1668,7 @@ class MainWindow(QMainWindow):
         self.model_edit.setText(value)
         self._save_user_settings()
         self.models_status.setText(f"Using {value}")
-        self.nav.setCurrentRow(2)
+        self.nav.setCurrentRow(3)
 
     def _reload_model_choices(self, *_: Any) -> None:
         self._populate_model_choices(reload_ollama=True)

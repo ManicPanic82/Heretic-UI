@@ -23,6 +23,18 @@ def test_main_window_builds_all_pages_and_controls():
 
     assert window.nav.count() == 10
     assert window.pages.count() == 10
+    assert [window.nav.item(i).text() for i in range(window.nav.count())] == [
+        "Overview",
+        "Install",
+        "Models",
+        "New Run",
+        "Advanced Config",
+        "Run Monitor",
+        "Run History",
+        "Benchmark",
+        "Reproduction Tools",
+        "Chat",
+    ]
     assert window.models_table.columnCount() == 2
     assert window.progress.value() == 0
     assert window.config_editor.toPlainText()
