@@ -177,3 +177,27 @@ def test_launch_config_remap_never_mutates_the_persisted_config():
     assert source["max_memory"] == {"1": "3GiB", "2": "4GiB", "cpu": "16GiB"}
     assert launch_config_with_remapped_memory(source, "1,2") == first
     assert launch_config_with_remapped_memory({"n_trials": 1}, "0") == {"n_trials": 1}
+
+
+def test_cuda_visibility_uses_physical_uuids_when_probe_has_inherited_mask():
+    from heretic_ui.runtime import (
+        cuda_device_visibility,
+        remap_max_memory_for_cuda_visibility,
+    )
+
+    # These UUIDs are already in the probe process's logical order, not host ordinal order.
+    uuids = ["GPU-physical-one", "GPU-physical-zero"]
+    visibility = cuda_device_visibility([0], 2, uuids)
+    assert visibility == "GPU-physical-one"
+    assert remap_max_memory_for_cuda_visibility(
+        {"0": "3GiB", "1": "4GiB", "cpu": "16GiB"},
+        visibility,
+        [0],
+    ) == {"0": "3GiB", "cpu": "16GiB"}
+
+
+def test_cuda_visibility_rejects_missing_or_incomplete_uuid_data():
+    from heretic_ui.runtime import cuda_device_visibility
+
+    with pytest.raises(ValueError):
+        cuda_device_visibility([0], 2, ["GPU-only-one"])

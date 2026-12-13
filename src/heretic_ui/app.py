@@ -229,7 +229,7 @@ class OllamaLister(QObject):
         self.finished.emit(ollama_models())
 
 
-def supported_cuda_devices(python_path: Path) -> str | None:
+def supported_cuda_devices(python_path: Path) -> tuple[str | None, list[int]]:
     """Return the CUDA visibility mask for bitsandbytes 4-bit.
 
     None means all detected devices are supported. An empty string means no
@@ -238,14 +238,21 @@ def supported_cuda_devices(python_path: Path) -> str | None:
     """
     script = r"""
 import json, torch
-supported, total = [], 0
+supported, total, uuids = [], 0, []
 if torch.cuda.is_available():
     total = torch.cuda.device_count()
     for i in range(total):
         p = torch.cuda.get_device_properties(i)
+        uuid = getattr(p, "uuid", None)
+        if not uuid:
+            raise RuntimeError(
+                "This PyTorch build does not expose physical CUDA device UUIDs; "
+                "refusing to construct an unsafe GPU visibility mask."
+            )
+        uuids.append(str(uuid))
         if (p.major, p.minor) >= (6, 0):
             supported.append(i)
-print(json.dumps({"supported": supported, "total": total}))
+print(json.dumps({"supported": supported, "total": total, "uuids": uuids}))
 """
     try:
         result = subprocess.run(
@@ -270,9 +277,9 @@ print(json.dumps({"supported": supported, "total": total}))
         indices, total = data.get("supported"), data.get("total")
         if not isinstance(indices, list) or not isinstance(total, int):
             raise ValueError("CUDA probe returned an unexpected response")
-        return filter_cuda_visibility(
-            os.environ.get("CUDA_VISIBLE_DEVICES"), indices, total
-        )
+        uuids = data.get("uuids")
+        visibility = cuda_device_visibility(indices, total, uuids)
+        return visibility, sorted(set(indices))
     except (
         OSError,
         subprocess.SubprocessError,
@@ -1092,6 +1099,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.trial_label)
         self.run_log = QPlainTextEdit()
         self.run_log.setReadOnly(True)
+        # Keep the live widget bounded; the complete run log is written to disk.
+        self.run_log.setMaximumBlockCount(20_000)
         self.run_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.run_log.setFont(QFont("Consolas", 9))
         layout.addWidget(self.run_log, 1)
@@ -1101,7 +1110,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_run)
         clear = QPushButton("Clear log")
-        clear.clicked.connect(self.run_log.clear)
+        clear.clicked.connect(self.clear_run_log)
         buttons.addWidget(self.stop_button)
         buttons.addWidget(clear)
         buttons.addStretch(1)
@@ -1975,7 +1984,7 @@ class MainWindow(QMainWindow):
                 if isinstance(elapsed, (int, float)):
                     details.append(f"{elapsed / 60:.1f} min")
                 if isinstance(trial_rate, (int, float)):
-                    details.append(f"{trial_rate:.1f} s/trial")
+                    details.append(f"{trial_rate:.1f} s between starts")
                 timing = " · ".join(details)
                 suffix = f" · {timing}" if timing else ""
                 item = QListWidgetItem(
@@ -2405,7 +2414,9 @@ class MainWindow(QMainWindow):
             launch_config.update(extra_settings)
         if launch_config.get("quantization") == "bnb_4bit":
             try:
-                cuda_devices = supported_cuda_devices(self.env_python)
+                cuda_devices, visible_device_indices = supported_cuda_devices(
+                    self.env_python
+                )
             except RuntimeError as exc:
                 QMessageBox.critical(
                     self,
@@ -2435,7 +2446,7 @@ class MainWindow(QMainWindow):
                 self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
                 if isinstance(launch_config.get("max_memory"), dict):
                     effective_config = launch_config_with_remapped_memory(
-                        launch_config, cuda_devices
+                        launch_config, cuda_devices, visible_device_indices
                     )
                     launch_config_path = config_path.with_name("config.launch.toml")
                     launch_config_path.write_text(
@@ -3096,6 +3107,12 @@ class MainWindow(QMainWindow):
             (json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8")
         )
         self.run_process.waitForBytesWritten(1000)
+
+    def clear_run_log(self) -> None:
+        """Clear visible and queued log output without touching the run's disk log."""
+        self._display_log_timer.stop()
+        self._display_log_buffer.clear()
+        self.run_log.clear()
 
     def append_run_log(self, text: str) -> None:
         # Coalesce bursts of subprocess output to avoid repainting the entire
