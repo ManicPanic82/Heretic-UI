@@ -25,5 +25,8 @@ heretic-ui = "heretic_ui.app:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+heretic_ui = ["presets/*.toml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

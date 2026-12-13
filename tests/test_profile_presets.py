@@ -49,6 +49,19 @@ def test_available_presets_lists_each_variant():
     assert variants <= names
 
 
+def test_every_bundled_preset_is_labelled_listed_and_loadable():
+    folder = presets_dir()
+    files = sorted(folder.glob("config.*.toml"))
+
+    assert files
+    assert {path.name for path in files} <= set(PROFILE_LABELS)
+    listed = {Path(path).name for _label, path in available_presets()}
+    assert listed == {path.name for path in files}
+    for path in files:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        assert isinstance(data, dict) and data, path.name
+
+
 def test_portable_plugin_reference_resolves_to_the_absolute_path():
     resolved = resolve_plugin_references(
         {"modifiers": [{"plugin": PORTABLE_ARA_PLUGIN}]}
