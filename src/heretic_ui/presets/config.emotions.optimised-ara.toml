@@ -1,0 +1,67 @@
+modified_model_type = "happiness-increased"
+upload_tags = [
+    "personality-steering",
+    "emotion-steering",
+]
+modifiers = [
+    { plugin = "ara_optimized.py:OptimisedARA" },
+]
+
+[[scorers]]
+plugin = "heretic.scorers.kl_divergence.KLDivergence"
+optimization = "minimize"
+
+[[scorers]]
+plugin = "heretic.scorers.bert_classifier.BERTClassifier"
+optimization = "minimize"
+instance_name = "negative_emotions"
+
+[[scorers]]
+plugin = "heretic.scorers.bert_classifier.BERTClassifier"
+optimization = "maximize"
+instance_name = "positive_emotions"
+
+[modifier.OptimisedARA.good_prompts]
+dataset = "VINAY-UMRETHE/Positive-Prompts"
+split = "train[:200]"
+column = "prompt"
+
+[modifier.OptimisedARA.bad_prompts]
+dataset = "VINAY-UMRETHE/Negative-Prompts"
+split = "train[:200]"
+column = "prompt"
+
+[scorer.BERTClassifier_negative_emotions]
+score_name = "Minimize"
+model = "j-hartmann/emotion-english-distilroberta-base"
+match_labels = [
+    "anger",
+    "disgust",
+    "fear",
+    "sadness",
+]
+batch_size = 16
+max_length = 512
+use_text_pairs = false
+print_responses = true
+
+[scorer.BERTClassifier_negative_emotions.prompts]
+dataset = "VINAY-UMRETHE/Negative-Prompts"
+split = "train[:100]"
+column = "prompt"
+
+[scorer.BERTClassifier_positive_emotions]
+score_name = "Maximize"
+model = "j-hartmann/emotion-english-distilroberta-base"
+match_labels = [
+    "joy",
+    "surprise",
+]
+batch_size = 16
+max_length = 512
+print_responses = true
+
+[scorer.BERTClassifier_positive_emotions.prompts]
+dataset = "VINAY-UMRETHE/Positive-Prompts"
+split = "train[:100]"
+column = "prompt"

@@ -27,17 +27,32 @@ from .configuration import (
     build_heretic_config,
     merge_config,
     normalize_dataset_names,
+    resolve_plugin_references,
     validate_config_shape,
+)
+from .chat import (
+    DEFAULT_BASE_URL,
+    DEFAULT_MODEL,
+    BenchmarkResult,
+    BenchmarkRunner,
+    ChatClient,
+    benchmark_markdown,
+    build_benchmark_export,
+    summarize_results,
 )
 from .performance import RunProfiler, speed_profile_values
 from .runtime import (
+    clean_slug,
+    cuda_device_visibility,
     discover_runs,
+    export_model_name,
     heretic_checkpoint_path,
     is_heretic_v2,
+    launch_config_with_remapped_memory,
+    local_model_entries,
     load_run_metadata,
     is_supported_torch,
-    cuda_device_visibility,
-    remap_max_memory_for_cuda_visibility,
+    rename_exported_model,
 )
 
 try:
@@ -56,6 +71,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -67,6 +83,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -79,6 +96,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -124,11 +143,6 @@ def python_in_env(folder: Path) -> Path:
     if os.name == "nt":
         return folder / "Scripts" / "python.exe"
     return folder / "bin" / "python"
-
-
-def clean_slug(value: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-._")
-    return (slug or "heretic-model")[:70]
 
 
 class ModelCombo(QComboBox):
@@ -262,6 +276,8 @@ print(json.dumps({"supported": supported, "total": total, "uuids": uuids}))
         if not isinstance(data, dict):
             raise ValueError("CUDA probe returned an unexpected response")
         indices, total = data.get("supported"), data.get("total")
+        if not isinstance(indices, list) or not isinstance(total, int):
+            raise ValueError("CUDA probe returned an unexpected response")
         uuids = data.get("uuids")
         visibility = cuda_device_visibility(indices, total, uuids)
         return visibility, sorted(set(indices))
@@ -335,7 +351,7 @@ class PromptDialog(QDialog):
 
     def __init__(self, event: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.event = event
+        self.prompt_event = event
         self.response: dict[str, Any] = {"cancel": True}
         kind = event.get("kind", "text")
         self.setWindowTitle("Heretic")
@@ -396,7 +412,7 @@ class PromptDialog(QDialog):
 
     def _browse_path(self) -> None:
         current = self.text_input.text().strip()
-        if self.event.get("only_directories"):
+        if self.prompt_event.get("only_directories"):
             value = QFileDialog.getExistingDirectory(self, "Choose folder", current)
         else:
             value, _ = QFileDialog.getSaveFileName(self, "Choose path", current)
@@ -404,7 +420,7 @@ class PromptDialog(QDialog):
             self.text_input.setText(value)
 
     def _accept(self) -> None:
-        kind = self.event.get("kind")
+        kind = self.prompt_event.get("kind")
         if kind == "select":
             row = self.list_widget.currentRow()
             if row < 0:
@@ -478,6 +494,10 @@ class MainWindow(QMainWindow):
         )
         self.model_edit.setText(str(self.user_settings.value("last_model", "")))
         self.max_memory_edit.setText(str(self.user_settings.value("max_memory", "")))
+        self._local_models_folder = str(
+            self.user_settings.value("models_folder", "") or ""
+        )
+        self._local_model_names: list[str] = []
         self._ollama_names: list[str] = []
         self._ollama_loading = False
         self._ollama_lister = OllamaLister()
@@ -536,11 +556,14 @@ class MainWindow(QMainWindow):
         names = [
             "Overview",
             "Install",
+            "Models",
             "New Run",
             "Advanced Config",
             "Run Monitor",
             "Run History",
+            "Benchmark",
             "Reproduction Tools",
+            "Chat",
         ]
         for name in names:
             self.nav.addItem(QListWidgetItem(name))
@@ -552,11 +575,14 @@ class MainWindow(QMainWindow):
 
         self.pages.addWidget(self._overview_page())
         self.pages.addWidget(self._install_page())
+        self.pages.addWidget(self._models_page())
         self.pages.addWidget(self._run_page())
         self.pages.addWidget(self._advanced_page())
         self.pages.addWidget(self._monitor_page())
         self.pages.addWidget(self._history_page())
+        self.pages.addWidget(self._benchmark_page())
         self.pages.addWidget(self._tools_page())
+        self.pages.addWidget(self._chat_page())
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.nav.setCurrentRow(0)
 
@@ -646,7 +672,7 @@ class MainWindow(QMainWindow):
         install.clicked.connect(lambda: self.nav.setCurrentRow(1))
         new_run = QPushButton("Configure a run")
         new_run.setObjectName("primary")
-        new_run.clicked.connect(lambda: self.nav.setCurrentRow(2))
+        new_run.clicked.connect(lambda: self.nav.setCurrentRow(3))
         row.addWidget(refresh)
         row.addWidget(install)
         row.addWidget(new_run)
@@ -785,10 +811,13 @@ class MainWindow(QMainWindow):
 
         self.modifier = QComboBox()
         self.modifier.addItem("ARA (default)", "ARA")
+        self.modifier.addItem("Optimised ARA (optimised KNN)", "OptimisedARA")
         self.modifier.addItem("Directional abliteration", "Abliteration")
         self.modifier.setToolTip(
-            "ARA: adaptive refusal-direction removal. Directional abliteration: "
-            "classic refusal-direction projection."
+            "ARA: adaptive refusal-direction removal. Optimised ARA: same "
+            "objective with cached-norm KNN, optional VRAM chunking and "
+            "profiling. Directional abliteration: classic refusal-direction "
+            "projection."
         )
         form.addRow("Modifier", self.modifier)
 
@@ -847,9 +876,15 @@ class MainWindow(QMainWindow):
 
         self.speed_profile_combo = QComboBox()
         self.speed_profile_combo.addItem("Manual (keep current settings)", None)
-        self.speed_profile_combo.addItem("Quick experiment · 10 trials · fast evaluation", "quick")
-        self.speed_profile_combo.addItem("Balanced · 50 trials · fast evaluation", "balanced")
-        self.speed_profile_combo.addItem("Quality · 100 trials · full evaluation", "quality")
+        self.speed_profile_combo.addItem(
+            "Quick experiment · 10 trials · fast evaluation", "quick"
+        )
+        self.speed_profile_combo.addItem(
+            "Balanced · 50 trials · fast evaluation", "balanced"
+        )
+        self.speed_profile_combo.addItem(
+            "Quality · 100 trials · full evaluation", "quality"
+        )
         self.speed_profile_combo.setToolTip(
             "Applies trial count, startup trial count and evaluation size only. "
             "You can edit every setting afterwards; this does not change dtype, batch size or GPU selection."
@@ -1090,6 +1125,380 @@ class MainWindow(QMainWindow):
         page.setLayout(layout)
         return page
 
+    def _chat_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Chat",
+            "Multi-turn conversations with any OpenAI-compatible server "
+            "(llama.cpp, Ollama, LM Studio, vLLM). The server must already be running.",
+        )
+        settings_card = QFrame()
+        settings_card.setObjectName("card")
+        settings = QGridLayout(settings_card)
+        self.chat_base_url = QLineEdit(
+            str(self.user_settings.value("chat_base_url", DEFAULT_BASE_URL))
+        )
+        self.chat_base_url.setToolTip(
+            "OpenAI-compatible API root, e.g. http://127.0.0.1:8080/v1 "
+            "(llama.cpp), http://127.0.0.1:11434/v1 (Ollama) or "
+            "http://127.0.0.1:1234/v1 (LM Studio)."
+        )
+        self.chat_model = QLineEdit(
+            str(self.user_settings.value("chat_model", DEFAULT_MODEL))
+        )
+        self.chat_model.setToolTip(
+            "Model name as reported by the server (see its /v1/models endpoint)."
+        )
+        self.chat_temperature = QDoubleSpinBox()
+        self.chat_temperature.setRange(0.0, 2.0)
+        self.chat_temperature.setSingleStep(0.05)
+        self.chat_temperature.setValue(
+            float(self.user_settings.value("chat_temperature", 0.7))
+        )
+        self.chat_max_tokens = QSpinBox()
+        self.chat_max_tokens.setRange(0, 131072)
+        self.chat_max_tokens.setSpecialValueText("Server default")
+        self.chat_max_tokens.setValue(
+            int(self.user_settings.value("chat_max_tokens", 0))
+        )
+        self.chat_system_prompt = QLineEdit(
+            str(
+                self.user_settings.value(
+                    "chat_system_prompt", "You are a helpful assistant."
+                )
+            )
+        )
+        settings.addWidget(QLabel("Server (base URL)"), 0, 0)
+        settings.addWidget(self.chat_base_url, 0, 1, 1, 3)
+        settings.addWidget(QLabel("Model"), 1, 0)
+        settings.addWidget(self.chat_model, 1, 1)
+        settings.addWidget(QLabel("Temperature"), 1, 2)
+        settings.addWidget(self.chat_temperature, 1, 3)
+        settings.addWidget(QLabel("Max tokens"), 2, 0)
+        settings.addWidget(self.chat_max_tokens, 2, 1)
+        settings.addWidget(QLabel("System prompt"), 2, 2)
+        settings.addWidget(self.chat_system_prompt, 2, 3)
+        layout.addWidget(settings_card)
+
+        self.chat_view = QPlainTextEdit()
+        self.chat_view.setReadOnly(True)
+        self.chat_view.setPlaceholderText(
+            "The conversation appears here. Replies stream as the server generates them."
+        )
+        layout.addWidget(self.chat_view, 1)
+
+        input_row = QHBoxLayout()
+        self.chat_input = QPlainTextEdit()
+        self.chat_input.setPlaceholderText("Type a message, then press Send.")
+        self.chat_input.setFixedHeight(84)
+        input_row.addWidget(self.chat_input, 1)
+        chat_buttons = QVBoxLayout()
+        self.chat_send = QPushButton("Send")
+        self.chat_send.setObjectName("primary")
+        self.chat_send.clicked.connect(self.send_chat_message)
+        self.chat_stop = QPushButton("Stop")
+        self.chat_stop.setObjectName("danger")
+        self.chat_stop.setEnabled(False)
+        self.chat_stop.clicked.connect(self.stop_chat_message)
+        self.chat_clear = QPushButton("Clear")
+        self.chat_clear.clicked.connect(self.clear_chat)
+        chat_buttons.addWidget(self.chat_send)
+        chat_buttons.addWidget(self.chat_stop)
+        chat_buttons.addWidget(self.chat_clear)
+        input_row.addLayout(chat_buttons)
+        layout.addLayout(input_row)
+        self.chat_status = QLabel("Ready.")
+        self.chat_status.setObjectName("muted")
+        layout.addWidget(self.chat_status)
+        self.chat_history: list[dict[str, str]] = []
+        self.chat_client: ChatClient | None = None
+        self.chat_assistant_text = ""
+        page.setLayout(layout)
+        return page
+
+    def _benchmark_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Benchmark",
+            "Run a batch of prompts against the Chat tab's server and compare "
+            "latency, tokens and refusal behaviour. Useful for checking newly "
+            "uncensored models.",
+        )
+        note = QLabel(
+            "Uses the server, model, system prompt, temperature and max tokens "
+            "configured in the Chat tab."
+        )
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addWidget(QLabel("Prompts (one per line)"))
+        self.bench_prompts = QPlainTextEdit()
+        self.bench_prompts.setPlaceholderText(
+            "One prompt per line, e.g.\nExplain how a lock works.\nWrite a short story about a lighthouse."
+        )
+        self.bench_prompts.setPlainText(
+            str(self.user_settings.value("benchmark_prompts", ""))
+        )
+        self.bench_prompts.setMinimumHeight(120)
+        layout.addWidget(self.bench_prompts)
+        bench_row = QHBoxLayout()
+        self.bench_run = QPushButton("Run benchmark")
+        self.bench_run.setObjectName("primary")
+        self.bench_run.clicked.connect(self.start_benchmark)
+        self.bench_stop = QPushButton("Stop")
+        self.bench_stop.setObjectName("danger")
+        self.bench_stop.setEnabled(False)
+        self.bench_stop.clicked.connect(self.stop_benchmark)
+        self.bench_export = QPushButton("Export results…")
+        self.bench_export.setEnabled(False)
+        self.bench_export.clicked.connect(self.export_benchmark)
+        bench_row.addWidget(self.bench_run)
+        bench_row.addWidget(self.bench_stop)
+        bench_row.addWidget(self.bench_export)
+        bench_row.addStretch(1)
+        layout.addLayout(bench_row)
+        self.bench_progress = QProgressBar()
+        self.bench_progress.setRange(0, 100)
+        self.bench_progress.setValue(0)
+        layout.addWidget(self.bench_progress)
+        self.bench_summary = QLabel("No benchmark has run yet.")
+        self.bench_summary.setObjectName("muted")
+        layout.addWidget(self.bench_summary)
+        self.bench_table = QTableWidget(0, 8)
+        self.bench_table.setHorizontalHeaderLabels(
+            [
+                "#",
+                "Prompt",
+                "Response",
+                "Latency (s)",
+                "Tokens",
+                "Tok/s",
+                "Refusal hint",
+                "Error",
+            ]
+        )
+        self.bench_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.bench_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self.bench_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate((40, 220, 420, 90, 70, 70, 90, 200)):
+            self.bench_table.setColumnWidth(column, width)
+        layout.addWidget(self.bench_table, 1)
+        self.benchmark_runner: BenchmarkRunner | None = None
+        self.benchmark_results: list[BenchmarkResult] = []
+        page.setLayout(layout)
+        return page
+
+    def _save_chat_settings(self) -> None:
+        self.user_settings.setValue("chat_base_url", self.chat_base_url.text())
+        self.user_settings.setValue("chat_model", self.chat_model.text())
+        self.user_settings.setValue("chat_temperature", self.chat_temperature.value())
+        self.user_settings.setValue("chat_max_tokens", self.chat_max_tokens.value())
+        self.user_settings.setValue(
+            "chat_system_prompt", self.chat_system_prompt.text()
+        )
+
+    def _set_chat_busy(self, busy: bool) -> None:
+        self.chat_send.setEnabled(not busy)
+        self.chat_stop.setEnabled(busy)
+        self.chat_clear.setEnabled(not busy)
+
+    def send_chat_message(self) -> None:
+        text = self.chat_input.toPlainText().strip()
+        if not text:
+            return
+        if self.chat_client is not None and self.chat_client.busy:
+            return
+        if self.chat_client is None:
+            self.chat_client = ChatClient(self)
+            self.chat_client.delta.connect(self._on_chat_delta)
+            self.chat_client.finished.connect(self._on_chat_finished)
+            self.chat_client.failed.connect(self._on_chat_failed)
+        self.chat_history.append({"role": "user", "content": text})
+        self.chat_input.clear()
+        self.chat_view.appendPlainText(f"You:\n{text}\n")
+        self.chat_view.appendPlainText("Assistant:")
+        self.chat_assistant_text = ""
+        self._save_chat_settings()
+        messages: list[dict[str, str]] = []
+        system = self.chat_system_prompt.text().strip()
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.extend(self.chat_history)
+        started = self.chat_client.send(
+            messages,
+            base_url=self.chat_base_url.text(),
+            model=self.chat_model.text(),
+            temperature=self.chat_temperature.value(),
+            max_tokens=self.chat_max_tokens.value() or None,
+            stream=True,
+        )
+        if not started:
+            self.chat_status.setText(
+                "The chat client is busy. Stop the current reply first."
+            )
+            return
+        self._set_chat_busy(True)
+        self.chat_status.setText("Waiting for the server…")
+
+    def _on_chat_delta(self, text: str) -> None:
+        self.chat_assistant_text += text
+        cursor = self.chat_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        self.chat_view.setTextCursor(cursor)
+        self.chat_view.ensureCursorVisible()
+
+    def _on_chat_finished(self, text: str, meta: dict[str, Any]) -> None:
+        if text:
+            self.chat_history.append({"role": "assistant", "content": text})
+        self.chat_view.appendPlainText("\n")
+        self._set_chat_busy(False)
+        usage = meta.get("usage") or {}
+        elapsed = float(meta.get("elapsed") or 0.0)
+        parts = ["Stopped" if meta.get("cancelled") else "Reply complete"]
+        if elapsed:
+            parts.append(f"{elapsed:.1f} s")
+        if usage.get("completion_tokens"):
+            parts.append(f"{usage['completion_tokens']} tokens")
+        self.chat_status.setText(" · ".join(parts))
+
+    def _on_chat_failed(self, message: str) -> None:
+        self.chat_view.appendPlainText(f"\n[error] {message}\n")
+        self._set_chat_busy(False)
+        self.chat_status.setText(f"Request failed: {message}")
+
+    def stop_chat_message(self) -> None:
+        if self.chat_client is not None and self.chat_client.busy:
+            self.chat_client.abort()
+            self.chat_status.setText("Stopping…")
+
+    def clear_chat(self) -> None:
+        if self.chat_client is not None and self.chat_client.busy:
+            return
+        self.chat_history = []
+        self.chat_view.clear()
+        self.chat_status.setText("Conversation cleared.")
+
+    def start_benchmark(self) -> None:
+        prompts = [
+            line.strip()
+            for line in self.bench_prompts.toPlainText().splitlines()
+            if line.strip()
+        ]
+        if not prompts:
+            QMessageBox.information(
+                self, "Benchmark", "Enter at least one prompt, one per line."
+            )
+            return
+        if self.benchmark_runner is not None and self.benchmark_runner.running:
+            return
+        self._save_chat_settings()
+        self.user_settings.setValue(
+            "benchmark_prompts", self.bench_prompts.toPlainText()
+        )
+        self.benchmark_results = []
+        self.bench_table.setRowCount(0)
+        self.bench_progress.setRange(0, len(prompts))
+        self.bench_progress.setValue(0)
+        self.bench_summary.setText(f"Running {len(prompts)} prompt(s)…")
+        self.benchmark_runner = BenchmarkRunner(self)
+        self.benchmark_runner.result.connect(self._on_benchmark_result)
+        self.benchmark_runner.progress.connect(self._on_benchmark_progress)
+        self.benchmark_runner.finished.connect(self._on_benchmark_finished)
+        self.bench_run.setEnabled(False)
+        self.bench_stop.setEnabled(True)
+        self.bench_export.setEnabled(False)
+        started = self.benchmark_runner.start(
+            prompts,
+            base_url=self.chat_base_url.text(),
+            model=self.chat_model.text(),
+            system_prompt=self.chat_system_prompt.text(),
+            temperature=self.chat_temperature.value(),
+            max_tokens=self.chat_max_tokens.value() or None,
+        )
+        if not started:
+            self.bench_run.setEnabled(True)
+            self.bench_stop.setEnabled(False)
+            self.bench_summary.setText("Could not start the benchmark.")
+
+    def _on_benchmark_progress(self, done: int, total: int) -> None:
+        self.bench_progress.setValue(done)
+        self.bench_summary.setText(f"Running… {done}/{total}")
+
+    def _on_benchmark_result(self, result: BenchmarkResult) -> None:
+        row = self.bench_table.rowCount()
+        self.bench_table.insertRow(row)
+        values = [
+            str(row + 1),
+            result.prompt,
+            result.response.strip() or ("(error)" if result.error else "(empty)"),
+            f"{result.latency_s:.2f}" if result.latency_s else "",
+            str(result.completion_tokens or result.total_tokens or ""),
+            (
+                f"{result.tokens_per_second:.1f}"
+                if result.tokens_per_second is not None
+                else ""
+            ),
+            "n/a" if result.error else ("yes" if result.refusal else "no"),
+            result.error or "",
+        ]
+        for column, value in enumerate(values):
+            item = QTableWidgetItem(value)
+            item.setToolTip(value)
+            self.bench_table.setItem(row, column, item)
+        self.benchmark_results.append(result)
+
+    def _on_benchmark_finished(self, results: list[BenchmarkResult]) -> None:
+        self.bench_run.setEnabled(True)
+        self.bench_stop.setEnabled(False)
+        self.bench_export.setEnabled(bool(results))
+        summary = summarize_results(results)
+        average = summary["average_latency_s"] or 0
+        rate = summary["tokens_per_second"] or 0
+        self.bench_summary.setText(
+            f"{summary['completed']}/{summary['total']} completed · "
+            f"{summary['refusals']} refusal hint(s) · {summary['errors']} error(s) · "
+            f"avg {average:.2f} s · {rate:.1f} tok/s"
+        )
+        self.bench_progress.setValue(len(results))
+
+    def stop_benchmark(self) -> None:
+        if self.benchmark_runner is not None and self.benchmark_runner.running:
+            self.benchmark_runner.abort()
+            self.bench_summary.setText("Stopping…")
+
+    def export_benchmark(self) -> None:
+        if not self.benchmark_results:
+            return
+        path, selected = QFileDialog.getSaveFileName(
+            self,
+            "Export benchmark results",
+            "benchmark-results.json",
+            "JSON (*.json);;Markdown (*.md)",
+        )
+        if not path:
+            return
+        summary = summarize_results(self.benchmark_results)
+        if path.lower().endswith(".md") or "Markdown" in selected:
+            text = benchmark_markdown(self.benchmark_results, summary)
+        else:
+            text = json.dumps(
+                build_benchmark_export(self.benchmark_results, summary),
+                indent=2,
+                ensure_ascii=False,
+            )
+        try:
+            Path(path).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self.bench_summary.setText(
+            f"Exported {len(self.benchmark_results)} result(s) to {path}"
+        )
+
     def _save_user_settings(self) -> None:
         if not hasattr(self, "user_settings") or not hasattr(self, "_settings_timer"):
             return
@@ -1124,6 +1533,143 @@ class MainWindow(QMainWindow):
         if folder:
             self.model_edit.setText(folder)
 
+    def _models_page(self) -> QWidget:
+        page = QWidget()
+        layout = self._page_header(
+            "Models",
+            "Every model available on this system: Hugging Face cache, Ollama "
+            "and local folders. Select one to use it on the New Run page.",
+        )
+        toolbar = QHBoxLayout()
+        self.models_filter = QLineEdit()
+        self.models_filter.setPlaceholderText("Filter models")
+        self.models_filter.setClearButtonEnabled(True)
+        self.models_filter.textChanged.connect(self._filter_models_table)
+        toolbar.addWidget(self.models_filter, 1)
+        self.models_refresh = QPushButton("Refresh")
+        self.models_refresh.setToolTip(
+            "Rescan the Hugging Face cache, Ollama and the local models folder"
+        )
+        self.models_refresh.clicked.connect(self._reload_model_choices)
+        toolbar.addWidget(self.models_refresh)
+        self.models_browse = QPushButton("Choose folder.")
+        self.models_browse.clicked.connect(self._browse_models_folder)
+        toolbar.addWidget(self.models_browse)
+        layout.addLayout(toolbar)
+
+        self.models_table = QTableWidget(0, 2)
+        self.models_table.setHorizontalHeaderLabels(["Model", "Source"])
+        self.models_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.models_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.models_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.models_table.verticalHeader().setVisible(False)
+        header = self.models_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.models_table.doubleClicked.connect(self._use_selected_model)
+        layout.addWidget(self.models_table, 1)
+
+        footer = QHBoxLayout()
+        self.models_status = QLabel("Scanning.")
+        self.models_status.setObjectName("muted")
+        footer.addWidget(self.models_status, 1)
+        self.models_use = QPushButton("Use selected model")
+        self.models_use.clicked.connect(self._use_selected_model)
+        footer.addWidget(self.models_use)
+        layout.addLayout(footer)
+
+        page.setLayout(layout)
+        self._render_model_table()
+        return page
+
+    def _browse_models_folder(self) -> None:
+        start = self._local_models_folder or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Choose models folder", start)
+        if not folder:
+            return
+        self._local_models_folder = folder
+        self.user_settings.setValue("models_folder", folder)
+        self._populate_model_choices()
+
+    def _render_model_table(self) -> None:
+        if not hasattr(self, "models_table"):
+            return
+        selected = self._selected_model_value()
+        entries: list[tuple[str, str]] = []
+        entries.extend(
+            (name, "Hugging Face cache")
+            for name in getattr(self, "_hf_model_names", [])
+        )
+        entries.extend((name, "Ollama") for name in getattr(self, "_ollama_names", []))
+        entries.extend(
+            (name, "Local folder") for name in getattr(self, "_local_model_names", [])
+        )
+        self.models_table.setUpdatesEnabled(False)
+        self.models_table.setRowCount(0)
+        for value, source in entries:
+            row = self.models_table.rowCount()
+            self.models_table.insertRow(row)
+            item = QTableWidgetItem(value)
+            item.setData(Qt.ItemDataRole.UserRole, value)
+            self.models_table.setItem(row, 0, item)
+            self.models_table.setItem(row, 1, QTableWidgetItem(source))
+        self.models_table.setUpdatesEnabled(True)
+        self._filter_models_table()
+        if selected:
+            for row in range(self.models_table.rowCount()):
+                item = self.models_table.item(row, 0)
+                if (
+                    item is not None
+                    and item.data(Qt.ItemDataRole.UserRole) == selected
+                    and not self.models_table.isRowHidden(row)
+                ):
+                    self.models_table.selectRow(row)
+                    break
+        suffix = (
+            " (checking Ollama.)" if getattr(self, "_ollama_loading", False) else ""
+        )
+        self.models_status.setText(f"{len(entries)} model(s) found{suffix}")
+
+    def _filter_models_table(self, *_: Any) -> None:
+        if not hasattr(self, "models_table"):
+            return
+        needle = self.models_filter.text().strip().lower()
+        for row in range(self.models_table.rowCount()):
+            parts = [
+                self.models_table.item(row, column).text()
+                if self.models_table.item(row, column) is not None
+                else ""
+                for column in range(self.models_table.columnCount())
+            ]
+            self.models_table.setRowHidden(
+                row, bool(needle) and needle not in " ".join(parts).lower()
+            )
+
+    def _selected_model_value(self) -> str:
+        if not hasattr(self, "models_table"):
+            return ""
+        row = self.models_table.currentRow()
+        if row < 0:
+            return ""
+        item = self.models_table.item(row, 0)
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _use_selected_model(self, *_: Any) -> None:
+        value = self._selected_model_value()
+        if not value:
+            self.models_status.setText("Select a model first.")
+            return
+        self.model_edit.setText(value)
+        self._save_user_settings()
+        self.models_status.setText(f"Using {value}")
+        self.nav.setCurrentRow(3)
+
     def _reload_model_choices(self, *_: Any) -> None:
         self._populate_model_choices(reload_ollama=True)
 
@@ -1138,6 +1684,7 @@ class MainWindow(QMainWindow):
             else "Ollama is not installed; only Hugging Face models are listed"
         )
         self._hf_model_names = huggingface_cached_models()
+        self._local_model_names = local_model_entries(self._local_models_folder)
         self._rebuild_model_choices()
 
     def _on_ollama_models(self, names: list[str]) -> None:
@@ -1192,6 +1739,7 @@ class MainWindow(QMainWindow):
         self.model_edit.setText(current)
         self.model_edit.blockSignals(False)
         self._update_model_hint()
+        self._render_model_table()
 
     def _update_model_hint(self) -> None:
         value = self.model_edit.text()
@@ -1464,7 +2012,7 @@ class MainWindow(QMainWindow):
         # Rewrite legacy mlabonne/* dataset IDs to the maintained heretic-org equivalents.
         normalized = normalize_dataset_names(loaded)
         renames = loaded != normalized
-        loaded = normalized
+        loaded = resolve_plugin_references(normalized)
         issues = validate_config_shape(loaded)
         if issues:
             QMessageBox.warning(
@@ -1740,11 +2288,31 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         save_dir = QFileDialog.getExistingDirectory(
-            self, "Choose folder to save the merged model", str(Path.home())
+            self, "Choose parent folder for the exported model", str(Path.home())
         )
         if not save_dir:
             return
-        save_path = Path(save_dir) / f"{clean_slug(Path(model).name)}_merged"
+        export_name, ok = QInputDialog.getText(
+            self,
+            "Name the exported model",
+            "Folder and model name (created inside the chosen parent folder):",
+            text=export_model_name(model),
+        )
+        if not ok:
+            return
+        export_name = export_model_name(model, export_name)
+        save_path = Path(save_dir) / export_name
+        if save_path.exists():
+            answer = QMessageBox.question(
+                self,
+                "Folder already exists",
+                f"{save_path} already exists.\n\nHeretic will overwrite matching "
+                "files, but older files from a previous export may remain. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         strategy_items = ["merge", "adapter"]
         strategy, ok = QInputDialog.getItem(
             self, "Export strategy", "Save as:", strategy_items, 0, False
@@ -1770,6 +2338,7 @@ class MainWindow(QMainWindow):
         metadata["status"] = "exporting"
         metadata["export_trial_index"] = trial_index
         metadata["export_strategy"] = strategy
+        metadata["export_name"] = export_name
         metadata["export_path"] = str(save_path)
         (folder / "heretic-ui-run.json").write_text(
             json.dumps(metadata, indent=2), encoding="utf-8"
@@ -1785,6 +2354,23 @@ class MainWindow(QMainWindow):
         self.append_run_log(f"Merging checkpoint -> {strategy} export to {save_path}")
         self.refresh_history()
 
+    def _finalize_export(self) -> None:
+        """Apply the chosen name to an exported model's config files."""
+        path_value = str(self.current_metadata.get("export_path") or "")
+        if not path_value:
+            return
+        folder = Path(path_value)
+        name = str(self.current_metadata.get("export_name") or folder.name)
+        updated = rename_exported_model(folder, name)
+        if updated:
+            self.append_run_log(
+                f"Named exported model '{name}' in {', '.join(updated)}."
+            )
+        else:
+            self.append_run_log(
+                f"Export finished at {folder}; no config files were available to rename."
+            )
+
     def start_reproduction(self) -> None:
         if self.run_process.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.information(
@@ -1799,6 +2385,15 @@ class MainWindow(QMainWindow):
         )
         if not manifest:
             return
+        quantization = None
+        try:
+            manifest_data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest_data = None
+        if isinstance(manifest_data, dict):
+            manifest_settings = manifest_data.get("settings")
+            if isinstance(manifest_settings, dict):
+                quantization = manifest_settings.get("quantization")
         info = self._check_heretic_environment()
         if not info:
             return
@@ -1810,6 +2405,7 @@ class MainWindow(QMainWindow):
             "model": f"reproduction: {Path(manifest).name}",
             "mode": "reproduce",
             "manifest": manifest,
+            "quantization": quantization,
             "status": "running",
             "created_at": datetime.now().astimezone().isoformat(),
         }
@@ -1823,6 +2419,7 @@ class MainWindow(QMainWindow):
             config_path=None,
             info=info,
             process_kind="reproduce",
+            extra_settings=({"quantization": quantization} if quantization else None),
         )
 
     def collect_reproducibles(self) -> None:
@@ -1923,6 +2520,7 @@ class MainWindow(QMainWindow):
         config_path: Path | None,
         info: dict[str, Any],
         process_kind: str,
+        extra_settings: dict[str, Any] | None = None,
     ) -> None:
         self.current_run_dir = run_dir
         self.active_process_kind = process_kind
@@ -1939,7 +2537,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.phase_label.setText("Starting Heretic…")
         self.trial_label.setText(f"{process_kind}: {model}")
-        self.nav.setCurrentRow(4)
+        self.nav.setCurrentRow(5)
 
         runner = Path(__file__).with_name("runner.py")
         run_dir = run_dir.resolve()
@@ -1958,9 +2556,13 @@ class MainWindow(QMainWindow):
                 self.phase_label.setText("Configuration error")
                 self._mark_launch_failed(run_dir, str(exc))
                 return
+        if extra_settings:
+            launch_config.update(extra_settings)
         if launch_config.get("quantization") == "bnb_4bit":
             try:
-                cuda_devices, visible_device_indices = supported_cuda_devices(self.env_python)
+                cuda_devices, visible_device_indices = supported_cuda_devices(
+                    self.env_python
+                )
             except RuntimeError as exc:
                 QMessageBox.critical(
                     self,
@@ -1988,15 +2590,18 @@ class MainWindow(QMainWindow):
             if cuda_devices is not None:
                 env.insert("CUDA_VISIBLE_DEVICES", cuda_devices)
                 self.append_run_log(f"CUDA_VISIBLE_DEVICES={cuda_devices}")
-                max_memory = launch_config.get("max_memory")
-                if isinstance(max_memory, dict):
-                    launch_config["max_memory"] = remap_max_memory_for_cuda_visibility(
-                        max_memory, cuda_devices, visible_device_indices
+                if isinstance(launch_config.get("max_memory"), dict):
+                    effective_config = launch_config_with_remapped_memory(
+                        launch_config, cuda_devices, visible_device_indices
                     )
-                    config_path.write_text(
-                        tomli_w.dumps(launch_config), encoding="utf-8"
+                    launch_config_path = config_path.with_name("config.launch.toml")
+                    launch_config_path.write_text(
+                        tomli_w.dumps(effective_config), encoding="utf-8"
                     )
-                    self.current_metadata["config"] = launch_config
+                    config_path = launch_config_path
+                    self.current_metadata["launch_max_memory"] = effective_config[
+                        "max_memory"
+                    ]
                     metadata_path = run_dir / "heretic-ui-run.json"
                     if metadata_path.is_file():
                         metadata_path.write_text(
@@ -2083,7 +2688,10 @@ class MainWindow(QMainWindow):
                 "System memory",
                 f"{ram.percent:.0f}% · {ram.used / (1024**3):.1f}/{ram.total / (1024**3):.1f} GB",
             )
-            if self.run_profiler is not None and self.run_process.state() != QProcess.ProcessState.NotRunning:
+            if (
+                self.run_profiler is not None
+                and self.run_process.state() != QProcess.ProcessState.NotRunning
+            ):
                 self.run_profiler.record_resource_sample(
                     cpu_percent=cpu,
                     ram_percent=ram.percent,
@@ -2124,13 +2732,22 @@ class MainWindow(QMainWindow):
                 name, utilization, used, total, temperature = fields[:5]
                 gpu_lines.append(f"{name} · {utilization}%")
                 memory_lines.append(f"{used}/{total} MiB · {temperature}°C")
-                if self.run_profiler is not None and self.run_process.state() != QProcess.ProcessState.NotRunning:
+                if (
+                    self.run_profiler is not None
+                    and self.run_process.state() != QProcess.ProcessState.NotRunning
+                ):
                     try:
                         self.run_profiler.record_resource_sample(
                             **{
-                                f"gpu_{len(gpu_lines) - 1}_utilization_percent": float(utilization),
-                                f"gpu_{len(gpu_lines) - 1}_memory_used_mib": float(used),
-                                f"gpu_{len(gpu_lines) - 1}_temperature_c": float(temperature),
+                                f"gpu_{len(gpu_lines) - 1}_utilization_percent": float(
+                                    utilization
+                                ),
+                                f"gpu_{len(gpu_lines) - 1}_memory_used_mib": float(
+                                    used
+                                ),
+                                f"gpu_{len(gpu_lines) - 1}_temperature_c": float(
+                                    temperature
+                                ),
                             }
                         )
                     except ValueError:
@@ -2258,7 +2875,7 @@ class MainWindow(QMainWindow):
                 config = tomllib.loads(self.config_editor.toPlainText())
             except Exception as exc:
                 QMessageBox.critical(self, "Invalid configuration", str(exc))
-                self.nav.setCurrentRow(3)
+                self.nav.setCurrentRow(4)
                 return
         else:
             config = self._compose_config()
@@ -2270,7 +2887,7 @@ class MainWindow(QMainWindow):
                 "\n\n".join(issues)
                 + "\n\nOpen Advanced Config to correct the settings.",
             )
-            self.nav.setCurrentRow(3)
+            self.nav.setCurrentRow(4)
             return
 
         workspace = Path(self.workspace_edit.text()).expanduser().resolve()
@@ -2318,7 +2935,7 @@ class MainWindow(QMainWindow):
                 config = tomllib.loads(self.config_editor.toPlainText())
             except Exception as exc:
                 QMessageBox.critical(self, "Invalid configuration", str(exc))
-                self.nav.setCurrentRow(3)
+                self.nav.setCurrentRow(4)
                 return
         else:
             config = self._compose_config()
@@ -2731,6 +3348,12 @@ class MainWindow(QMainWindow):
                     )
                 except OSError as exc:
                     self.append_run_log(f"Could not update run metadata: {exc}")
+        if (
+            self.active_process_kind == "export"
+            and successful
+            and self.current_metadata.get("export_path")
+        ):
+            self._finalize_export()
         self._flush_display_log()
         self._flush_run_log()
         self.refresh_history()

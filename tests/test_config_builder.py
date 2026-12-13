@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from heretic_ui.configuration import (
     apply_ui_controls,
     build_heretic_config,
@@ -43,7 +45,9 @@ def test_fast_eval_uses_smaller_prompt_splits():
     values["fast_eval"] = True
     config = build_heretic_config(values)
     assert config["batch_size_test_prompts"]["split"] == "train[:64]"
-    assert all(item["split"] == "train[:30]" for item in config["response_prefix_test_prompts"])
+    assert all(
+        item["split"] == "train[:30]" for item in config["response_prefix_test_prompts"]
+    )
     assert config["scorer"]["KeywordRate"]["prompts"]["split"] == "test[:30]"
     assert config["scorer"]["KLDivergence"]["prompts"]["split"] == "test[:30]"
 
@@ -74,6 +78,22 @@ def test_abliteration_modifier_selects_abliteration_plugin():
         == "heretic.modifiers.abliteration.Abliteration"
     )
     assert config["modifier"]["Abliteration"]["row_normalization"] == "full"
+
+
+def test_optimised_ara_modifier_selects_external_plugin():
+    values = base_values()
+    values["modifier"] = "OptimisedARA"
+
+    config = build_heretic_config(values)
+
+    plugin = config["modifiers"][0]["plugin"]
+    assert plugin.endswith("ara_optimized.py:OptimisedARA")
+    # Prefer an absolute path when the plugin file is present in the checkout.
+    assert Path(plugin.rsplit(":", 1)[0]).is_absolute()
+    assert config["modifier"]["OptimisedARA"]["knn_mode"] == "optimised"
+    assert config["modifier"]["OptimisedARA"]["preserve_row_magnitudes"] is True
+    # The built-in ARA configuration stays available as an alternative.
+    assert config["modifier"]["ARA"]["preserve_row_magnitudes"] is True
 
 
 def test_imported_preset_overrides_nested_defaults_and_replaces_lists():

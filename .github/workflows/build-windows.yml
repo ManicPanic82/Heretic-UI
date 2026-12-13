@@ -29,7 +29,7 @@ jobs:
           python -m pip install "pyinstaller>=6.0"
       - name: Build Windows application
         run: |
-          python -m PyInstaller --noconfirm --clean --windowed --name HereticUI --paths src --collect-all PySide6 --collect-all shiboken6 --add-data "src/heretic_ui/runner.py;heretic_ui" src/HereticUI.py
+          python -m PyInstaller --noconfirm --clean --windowed --name HereticUI --paths src --collect-all PySide6 --collect-all shiboken6 --add-data "src/heretic_ui/runner.py;heretic_ui" --add-data "src/heretic_ui/presets;heretic_ui/presets" src/HereticUI.py
       - name: Smoke-test the frozen desktop executable
         shell: pwsh
         run: |
@@ -38,6 +38,17 @@ jobs:
           if (-not (Test-Path $runner)) {
             throw "Packaged Heretic runner is missing: $runner"
           }
+          $presets = "dist/HereticUI/_internal/heretic_ui/presets"
+          if (-not (Test-Path $presets)) {
+            throw "Packaged behavior presets are missing: $presets"
+          }
+          $expected = Get-ChildItem "src/heretic_ui/presets" -Filter *.toml
+          foreach ($file in $expected) {
+            if (-not (Test-Path (Join-Path $presets $file.Name))) {
+              throw "Packaged behavior preset is missing: $($file.Name)"
+            }
+          }
+          python -c "import pathlib, sys, tomllib; folder = pathlib.Path('dist/HereticUI/_internal/heretic_ui/presets'); files = sorted(folder.glob('*.toml')); [tomllib.loads(path.read_text(encoding='utf-8')) for path in files]; print(f'{len(files)} packaged presets parsed'); sys.exit(0 if files else 1)"
           $exe = (Resolve-Path "dist/HereticUI/HereticUI.exe").Path
           $process = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 8

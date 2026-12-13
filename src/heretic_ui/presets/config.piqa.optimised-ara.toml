@@ -1,0 +1,7 @@
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.benchmark_score.BenchmarkScore", optimization = "maximize" },
+]
+modifiers = [
+    { plugin = "ara_optimized.py:OptimisedARA" },
+]

@@ -1,0 +1,7 @@
+scorers = [
+    { plugin = "heretic.scorers.bert_classifier.BERTClassifier", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+modifiers = [
+    { plugin = "ara_optimized.py:OptimisedARA" },
+]

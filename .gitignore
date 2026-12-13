@@ -7,8 +7,11 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+HereticUI/
 *.egg-info/
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
+.opencode/
+Heretic-UI-src/
