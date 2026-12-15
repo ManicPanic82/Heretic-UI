@@ -38,6 +38,7 @@ from .chat import (
     ChatClient,
     benchmark_markdown,
     build_benchmark_export,
+    match_model_name,
     summarize_results,
 )
 from .performance import RunProfiler, speed_profile_values
@@ -515,6 +516,7 @@ class MainWindow(QMainWindow):
         self.model_edit.editTextChanged.connect(self._save_user_settings)
         self.max_memory_edit.textChanged.connect(self._save_user_settings)
         self.model_edit.editTextChanged.connect(self._update_model_hint)
+        self.model_edit.editTextChanged.connect(self._sync_chat_model)
         self.install_process.readyReadStandardOutput.connect(self._install_output)
         self.install_process.finished.connect(self._install_finished)
         self.install_process.errorOccurred.connect(self._install_error)
@@ -1139,7 +1141,7 @@ class MainWindow(QMainWindow):
             str(self.user_settings.value("chat_base_url", DEFAULT_BASE_URL))
         )
         self.chat_base_url.setToolTip(
-            "OpenAI-compatible API root, e.g. http://127.0.0.1:8080/v1 "
+            "OpenAI-compatible API root, e.g. http://127.0.0.1:11434/v1 for Ollama "
             "(llama.cpp), http://127.0.0.1:11434/v1 (Ollama) or "
             "http://127.0.0.1:1234/v1 (LM Studio)."
         )
@@ -1692,6 +1694,7 @@ class MainWindow(QMainWindow):
         self._ollama_names = names
         self._refresh_models_button.setEnabled(True)
         self._rebuild_model_choices()
+        self._sync_chat_model(self.model_edit.text())
 
     def _add_model_row(self, text: str, source: str | None = None) -> None:
         self.model_edit.addItem(text)
@@ -1740,6 +1743,16 @@ class MainWindow(QMainWindow):
         self.model_edit.blockSignals(False)
         self._update_model_hint()
         self._render_model_table()
+
+    def _sync_chat_model(self, text: str) -> None:
+        """Use the training model in chat when the backend serves it."""
+        if not hasattr(self, "chat_model"):
+            return
+        candidates = [*self._ollama_names, self.chat_model.text().strip()]
+        match = match_model_name(text, candidates)
+        if match and self.chat_model.text().strip() != match:
+            self.chat_model.setText(match)
+            self.user_settings.setValue("chat_model", match)
 
     def _update_model_hint(self) -> None:
         value = self.model_edit.text()

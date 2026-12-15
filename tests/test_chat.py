@@ -37,6 +37,17 @@ def test_normalize_base_url():
     )
 
 
+def test_match_model_name_normalizes_org_and_separators():
+    from heretic_ui.chat import match_model_name
+
+    assert (
+        match_model_name("Qwen/Qwen3.5-4B", ["llama3:8b", "qwen3.5:4b"]) == "qwen3.5:4b"
+    )
+    assert match_model_name("qwen3.5:4b", ["Qwen/Qwen3.5-4B"]) == "Qwen/Qwen3.5-4B"
+    assert match_model_name("", ["a"]) == ""
+    assert match_model_name("unknown", ["a", "b"]) == ""
+
+
 def test_build_chat_payload():
     messages = [{"role": "user", "content": "hello"}]
     payload = build_chat_payload(

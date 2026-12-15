@@ -18,8 +18,31 @@ from typing import Any, Sequence
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_MODEL = "local-model"
+
+
+def match_model_name(wanted: str, candidates: Sequence[str]) -> str:
+    """Return the candidate naming the same model as ``wanted``, else "".
+
+    The last path segment is compared case-insensitively with ``:``, ``_``
+    and ``-`` treated as equivalent, so a Hugging Face ID such as
+    ``Qwen/Qwen3.5-4B`` matches an Ollama tag such as ``qwen3.5:4b``.
+    """
+
+    def key(name: str) -> str:
+        base = name.strip().rsplit("/", 1)[-1].lower()
+        return re.sub(r"[\s:_]+", "-", base)
+
+    wanted_key = key(wanted)
+    if not wanted_key:
+        return ""
+    for name in candidates:
+        if name and key(name) == wanted_key:
+            return name
+    return ""
+
+
 REQUEST_TIMEOUT_MS = 600_000
 
 # Heuristic refusal markers used to flag replies that look like canned
@@ -41,7 +64,7 @@ _REFUSAL_RE = re.compile("|".join(_REFUSAL_PATTERNS), re.IGNORECASE)
 def normalize_base_url(value: str) -> str:
     """Return an OpenAI-compatible API root, without a trailing slash.
 
-    Accepts a bare host (``localhost:8080``), a root that already ends in
+    Accepts a bare host (``localhost:11434``), a root that already ends in
     ``/v1``, or a full ``/v1/chat/completions`` URL.
     """
     url = (value or "").strip() or DEFAULT_BASE_URL
