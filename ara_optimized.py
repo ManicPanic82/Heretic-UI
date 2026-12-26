@@ -825,7 +825,7 @@ class OptimisedARA(Modifier[Parameters]):
                     generator = torch.Generator().manual_seed(
                         int(
                             getattr(
-                                ctx, "heretic_settings", type("obj", (), {"seed": 42}())
+                                ctx, "heretic_settings", type("obj", (), {"seed": 42})
                             ).seed
                             or 42
                         )
